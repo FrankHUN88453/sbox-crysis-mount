@@ -54,6 +54,9 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 		public readonly Dictionary<long, int> Remap = new();
 		/// <summary>Which vertex of the file each vertex here came from.</summary>
 		public readonly List<int> Sources = new();
+
+		/// <summary>Whether the material says its colour is shaded by the colours the file keeps at each vertex.</summary>
+		public bool Tinted;
 	}
 
 	/// <summary>A vertex that follows up to four bones.</summary>
@@ -267,7 +270,7 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 				var material = H.LoadMaterial( _file, cgf.MaterialName, subset.MaterialId );
 				if ( material is null ) continue;
 
-				if ( !batches.TryGetValue( material, out var batch ) ) batches[material] = batch = new Batch();
+				if ( !batches.TryGetValue( material, out var batch ) ) batches[material] = batch = new Batch { Tinted = H.TintedByVertex( _file, cgf.MaterialName, subset.MaterialId ) };
 
 				// What each face is made of goes with it, so a hit leaves the right mark and makes the right sound.
 				string made = H.SurfaceKind( _file, cgf.MaterialName, subset.MaterialId );
@@ -418,7 +421,7 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 				var material = H.LoadMaterial( _file, cgf.MaterialName, subset.MaterialId );
 				if ( material is null ) continue;
 
-				if ( !batches.TryGetValue( material, out var batch ) ) batches[material] = batch = new Batch();
+				if ( !batches.TryGetValue( material, out var batch ) ) batches[material] = batch = new Batch { Tinted = H.TintedByVertex( _file, cgf.MaterialName, subset.MaterialId ) };
 
 				int end = Math.Min( subset.FirstIndex + subset.IndexCount, part.Indices.Length );
 				for ( int i = subset.FirstIndex; i + 2 < end; i += 3 )
@@ -460,7 +463,19 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 		var texCoord = new Vector4( uv.X, uv.Y, 0f, 0f );
 
 		mapped = batch.Vertices.Count;
-		batch.Vertices.Add( new Vertex( position, normal, tangent, texCoord ) );
+		var vertex = new Vertex( position, normal, tangent, texCoord );
+
+		// Plants and worn things keep their shading here: darker towards the inside of a crown, in the creases of a wall.
+		// Kept to grey, and never darker than a third, so a file that uses the colours for something else can't stain it.
+		vertex.Color = Color32.White;
+		if ( batch.Tinted && part.Colors is not null && index < part.Colors.Length )
+		{
+			var shade = part.Colors[index];
+			byte grey = (byte)Math.Clamp( ( shade.r + shade.g + shade.b ) / 3, 85, 255 );
+			vertex.Color = new Color32( grey, grey, grey, 255 );
+		}
+
+		batch.Vertices.Add( vertex );
 		batch.Sources.Add( index );
 		batch.Remap[key] = mapped;
 		return mapped;

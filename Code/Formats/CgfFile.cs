@@ -29,6 +29,9 @@ public sealed class CgfFile
 		public Vector3[] Normals;
 		public Vector2[] TexCoords;
 		public Vector4[] Tangents;
+
+		/// <summary>A colour for each vertex, where the file has them: red, green, blue and a fourth value.</summary>
+		public Color32[] Colors;
 		public Vector4[] Binormals;
 		public int[] Indices;
 		public List<Subset> Subsets = new();
@@ -51,6 +54,7 @@ public sealed class CgfFile
 	const int StreamPositions = 0;
 	const int StreamNormals = 1;
 	const int StreamTexCoords = 2;
+	const int StreamColors = 3;
 	const int StreamIndices = 5;
 	const int StreamTangents = 6;
 
@@ -409,6 +413,17 @@ public sealed class CgfFile
 			{
 				int o = uvs + i * 8;
 				part.TexCoords[i] = new Vector2( F32( o ), F32( o + 4 ) );
+			}
+		}
+
+		var colors = ReadStream( I32( streams + StreamColors * 4 ), StreamColors, out int colorSize, out int colorCount );
+		if ( colors >= 0 && ( colorSize == 4 || colorSize == 3 ) && colorCount == posCount )
+		{
+			part.Colors = new Color32[posCount];
+			for ( int i = 0; i < posCount; i++ )
+			{
+				int o = colors + i * colorSize;
+				part.Colors[i] = new Color32( _data[o], _data[o + 1], _data[o + 2], colorSize == 4 ? _data[o + 3] : (byte)255 );
 			}
 		}
 

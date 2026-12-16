@@ -471,6 +471,32 @@ public sealed class GameMount : BaseGameMount
 		return material;
 	}
 
+	readonly ConcurrentDictionary<string, bool> _vertexTinted = new();
+
+	/// <summary>Whether a sub material says its colour is shaded by the colours kept at each vertex of the model.</summary>
+	public bool TintedByVertex( string modelFile, string materialName, int subMaterial )
+	{
+		string mtl = FindMaterialFile( modelFile, materialName );
+		if ( mtl is null ) return false;
+
+		return _vertexTinted.GetOrAdd( $"{mtl}#{subMaterial}", _ =>
+		{
+			try
+			{
+				var root = MaterialFile( mtl );
+				var node = root;
+				var subs = root?.Child( "SubMaterials" );
+				if ( subs is not null && subs.Children.Count > 0 )
+					node = subs.Children[Math.Clamp( subMaterial, 0, subs.Children.Count - 1 )];
+				return node?.Get( "StringGenMask", "" ).Contains( "%VERTCOLORS", StringComparison.OrdinalIgnoreCase ) == true;
+			}
+			catch ( Exception )
+			{
+				return false;
+			}
+		} );
+	}
+
 	readonly ConcurrentDictionary<string, string> _surfaceKinds = new();
 
 	/// <summary>
@@ -923,7 +949,8 @@ public sealed class GameMount : BaseGameMount
 			}
 		}
 
-		string diffuse = null, bump = null, named = "";
+		string diffuse = null, bump = null, named = "", shine = null, fine = null;
+		XmlNode laid = null, fineLaid = null;
 		var textures = node.Child( "Textures" );
 		if ( textures is not null )
 		{
@@ -932,6 +959,11 @@ public sealed class GameMount : BaseGameMount
 				string map = texture.Get( "Map", "" );
 				if ( map.Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) { named = texture.Get( "File" ) ?? ""; diffuse = ResolveTexture( named ); }
 				else if ( map.Equals( "Bumpmap", StringComparison.OrdinalIgnoreCase ) || map.Equals( "Normal", StringComparison.OrdinalIgnoreCase ) ) bump = ResolveTexture( texture.Get( "File" ) );
+				else if ( map.Equals( "Specular", StringComparison.OrdinalIgnoreCase ) ) shine = ResolveTexture( texture.Get( "File" ) );
+				else if ( map.Equals( "Detail", StringComparison.OrdinalIgnoreCase ) ) { fine = ResolveTexture( texture.Get( "File" ) ); fineLaid = texture.Child( "TexMod" ); }
+
+				// How a picture is laid on: repeated, shifted, or kept moving.
+				if ( map.Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) laid = texture.Child( "TexMod" );
 			}
 		}
 
@@ -980,6 +1012,11 @@ public sealed class GameMount : BaseGameMount
 
 			if ( soft ) material.Set( "Roughness", Grey( 232 ) );
 
+			ApplyLaying( material, laid );
+			bool shaped = ApplyShine( material, shine, node, soft );
+			ApplyFineDetail( material, fine, fineLaid, node );
+			ApplyGlow( material, node, color is not null );
+
 			// Some materials say they glow in a colour of their own; here that is a faint even glow in that colour.
 			var extras = node.Child( "PublicParams" );
 			if ( extras is not null && extras.Attributes.ContainsKey( "SparksColor" ) )
@@ -1009,7 +1046,8 @@ public sealed class GameMount : BaseGameMount
 			{
 				material.Set( "g_flMetalness", metalness );
 				byte rough = (byte)Math.Clamp( 255f * ( 0.85f - tight * 0.6f - ( metal ? 0.15f : weapon ? 0.05f : 0f ) ), metal ? 50f : 105f, 230f );
-				material.Set( "Roughness", Grey( rough ) );
+				// A picture of where the thing shines says more than one evenness for the whole of it.
+				if ( !shaped ) material.Set( "Roughness", Grey( rough ) );
 			}
 
 			// Without a texture the material's own colour is all there is to see.
@@ -1034,6 +1072,116 @@ public sealed class GameMount : BaseGameMount
 
 	/// <summary>Which of the game's shaders the materials seen so far ask for, with a few of the materials that do.</summary>
 	public readonly ConcurrentDictionary<string, string> ShaderUse = new( StringComparer.OrdinalIgnoreCase );
+
+	/// <summary>
+	/// Lay the picture on as the material says: so many repeats each way, shifted so far, and for the ones
+	/// the game keeps sliding, sliding at the rate it gives. Call with the creation lock held.
+	/// </summary>
+	static void ApplyLaying( Material material, XmlNode laid )
+	{
+		if ( laid is null || laid.Attributes.Count == 0 ) return;
+
+		float across = laid.GetFloat( "TileU", 1f ), down = laid.GetFloat( "TileV", 1f );
+		if ( MathF.Abs( across ) < 0.001f ) across = 1f;
+		if ( MathF.Abs( down ) < 0.001f ) down = 1f;
+		if ( across != 1f || down != 1f ) material.Set( "g_vTexCoordScale", new Vector2( across, down ) );
+
+		float shiftU = laid.GetFloat( "OffsetU", 0f ), shiftV = laid.GetFloat( "OffsetV", 0f );
+		if ( shiftU != 0f || shiftV != 0f ) material.Set( "g_vTexCoordOffset", new Vector2( shiftU, shiftV ) );
+
+		// The game has several ways of moving a picture; the steady slide is the one that carries over as it is.
+		float slideU = laid.GetInt( "TexMod_UOscillatorType", 0 ) == 1 ? laid.GetFloat( "TexMod_UOscillatorRate", 0f ) : 0f;
+		float slideV = laid.GetInt( "TexMod_VOscillatorType", 0 ) == 1 ? laid.GetFloat( "TexMod_VOscillatorRate", 0f ) : 0f;
+		if ( slideU != 0f || slideV != 0f ) material.Set( "g_vTexCoordScrollSpeed", new Vector2( slideU, slideV ) );
+	}
+
+	readonly ConcurrentDictionary<string, Texture> _shines = new();
+
+	/// <summary>
+	/// Where the material's own picture of its shine is bright the surface is made smooth, where it is dark, rough.
+	/// False when the material has no such picture. Call with the creation lock held.
+	/// </summary>
+	bool ApplyShine( Material material, string shine, XmlNode node, bool soft )
+	{
+		if ( shine is null ) return false;
+
+		// Some materials keep how smooth they are apart from how bright they shine, in the picture's fourth channel.
+		bool apart = node.Get( "StringGenMask", "" ).Contains( "%GLOSS_MAP", StringComparison.OrdinalIgnoreCase );
+		var rough = _shines.GetOrAdd( $"{shine}#{( apart ? 1 : 0 )}#{( soft ? 1 : 0 )}", _ =>
+		{
+			try
+			{
+				var rgba = DecodePixels( shine, false, out int width, out int height );
+				if ( rgba is null || width == 0 || height == 0 ) return null;
+
+				var pixels = new byte[rgba.Length];
+				for ( int i = 0; i < rgba.Length; i += 4 )
+				{
+					float bright = apart ? rgba[i + 3] : MathF.Max( rgba[i], MathF.Max( rgba[i + 1], rgba[i + 2] ) );
+					float level = 238f - bright * ( soft ? 0.35f : 0.6f );
+					byte grey = (byte)Math.Clamp( level, 70f, 240f );
+					pixels[i] = pixels[i + 1] = pixels[i + 2] = grey;
+					pixels[i + 3] = 255;
+				}
+
+				return Texture.Create( width, height, ImageFormat.RGBA8888 ).WithName( AssetPath( "shine/" + shine + ( apart ? "_a" : "" ) + ( soft ? "_s" : "" ) ) ).WithData( pixels ).WithMips().Finish();
+			}
+			catch ( Exception )
+			{
+				return null;
+			}
+		} );
+
+		if ( rough is null ) return false;
+		material.Set( "Roughness", rough );
+		return true;
+	}
+
+	/// <summary>
+	/// The fine pattern some materials repeat many times over their main picture, to keep them from going
+	/// smooth close up. Call with the creation lock held.
+	/// </summary>
+	void ApplyFineDetail( Material material, string fine, XmlNode laid, XmlNode node )
+	{
+		if ( fine is null ) return;
+
+		var pattern = LoadTexture( fine, false );
+		if ( pattern is null ) return;
+
+		float across = laid?.GetFloat( "TileU", 1f ) ?? 1f, down = laid?.GetFloat( "TileV", 1f ) ?? 1f;
+		if ( MathF.Abs( across ) < 0.001f ) across = 1f;
+		if ( MathF.Abs( down ) < 0.001f ) down = 1f;
+		float strength = node.Child( "PublicParams" )?.GetFloat( "DetailTextureStrength", 0.5f ) ?? 0.5f;
+
+		material.SetFeature( "F_DETAIL_TEXTURE", 1 );
+		material.Set( "Detail", pattern );
+		material.Set( "g_tDetail", pattern );
+		material.Set( "TextureDetail", pattern );
+		material.Set( "DetailMask", Texture.White );
+		material.Set( "g_tDetailMask", Texture.White );
+		material.Set( "TextureDetailMask", Texture.White );
+		material.Set( "g_flDetailBlendFactor", Math.Clamp( strength, 0.15f, 0.8f ) );
+		material.Set( "g_flDetailBlendToFull", 0f );
+		material.Set( "g_vDetailTexCoordScale", new Vector2( across, down ) );
+	}
+
+	/// <summary>
+	/// What the material says glows by itself is lit from within: lamps, screens, signs. Call with the creation lock held.
+	/// </summary>
+	void ApplyGlow( Material material, XmlNode node, bool pictured )
+	{
+		float amount = node.GetFloat( "GlowAmount", 0f );
+		var own = ParseColor( node.Get( "Emissive" ) );
+		bool lit = node.Get( "Emissive" ) is not null && MathF.Max( own.r, MathF.Max( own.g, own.b ) ) > 0.15f;
+		if ( amount < 0.05f && !lit ) return;
+
+		// A glow given as an amount lights the picture as it is; one given as a colour lights it in that colour.
+		float strength = Math.Clamp( MathF.Max( amount, lit ? MathF.Max( own.r, MathF.Max( own.g, own.b ) ) : 0f ), 0.1f, 1f );
+		material.SetFeature( "F_SELF_ILLUM", 1 );
+		material.Set( "SelfIllumMask", Grey( (byte)( 60f + strength * 190f ) ) );
+		if ( lit && amount < 0.05f && pictured ) material.Set( "g_vSelfIllumTint", new Color( own.r, own.g, own.b ) );
+		material.Set( "g_flSelfIllumScale", 0.6f + strength * 1.4f );
+	}
 
 	readonly Dictionary<byte, Texture> _greys = new();
 

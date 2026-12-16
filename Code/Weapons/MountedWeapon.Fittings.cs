@@ -159,6 +159,7 @@ public sealed partial class MountedWeapon
 	bool _through;
 	static readonly Dictionary<string, Hud.MovieScreen> _scopeScreens = new();
 	static RealTimeSince _scopeTried = 100f;
+	static readonly Dictionary<string, Vector2> _scopeMiddle = new();
 
 	/// <summary>The scope fitted, if one is: the game keeps a view through each kind in a file of its own.</summary>
 	string ScopeFile
@@ -199,16 +200,49 @@ public sealed partial class MountedWeapon
 		if ( through != _through && ViewModel.IsValid() )
 		{
 			_through = through;
+			// Faded out rather than switched off: the weapon's animations still have to run behind the scope.
 			foreach ( var shown in ViewModel.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) )
-				shown.Enabled = !through;
+				shown.Tint = through ? Color.White.WithAlpha( 0f ) : Color.White;
 		}
 
 		if ( !through ) return;
 
-		// The movie's stage is 1024 by 768; on a wider screen more of it is shown to either side.
+		// The movie's stage is 1024 by 768; on a wider screen more of it is shown to either side. The game
+		// moves the picture to the middle of the screen in its own code; here that is done by where the
+		// picture's ink turned out to lie the first time it was painted.
 		float scale = Screen.Height / 768f;
 		float wide = Screen.Width / scale;
-		screen.Draw( Scene.Camera.Hud, new Rect( 512f - wide * 0.5f, 0f, wide, 768f ), new Rect( 0f, 0f, Screen.Width, Screen.Height ) );
+		if ( screen.Opening is { } round && !_scopeMiddle.ContainsKey( file ) )
+		{
+			// The round of the scope belongs in the middle of the screen; the picture is painted again from there.
+			_scopeMiddle[file] = new Vector2( ( round.x - Screen.Width * 0.5f ) / scale, ( round.y - Screen.Height * 0.5f ) / scale );
+			screen.Touch();
+		}
+		_scopeMiddle.TryGetValue( file, out var shift );
+
+		var hud = Scene.Camera.Hud;
+		var all = new Rect( 0f, 0f, Screen.Width, Screen.Height );
+		screen.Draw( hud, new Rect( 512f - wide * 0.5f + shift.x, shift.y, wide, 768f ), all );
+
+		// Whatever the picture leaves bare at the edges of a wide screen is closed off like the rest of the surround.
+		if ( screen.Ink is { } drawn && _scopeMiddle.ContainsKey( file ) )
+		{
+			var dark = Color.Black.WithAlpha( 0.55f );
+			var none = Vector4.Zero;
+			var clear = Color.Transparent;
+			foreach ( var rect in new[]
+			{
+				new Rect( 0f, 0f, drawn.Left, Screen.Height ),
+				new Rect( drawn.Right, 0f, Screen.Width - drawn.Right, Screen.Height ),
+				new Rect( drawn.Left, 0f, drawn.Width, drawn.Top ),
+				new Rect( drawn.Left, drawn.Bottom, drawn.Width, Screen.Height - drawn.Bottom ),
+			} )
+			{
+				if ( rect.Width <= 0.5f || rect.Height <= 0.5f ) continue;
+				var bare = rect;
+				hud.DrawRect( bare, dark, none, none, clear );
+			}
+		}
 	}
 
 	/// <summary>Keeps a model on its bone for everything that is fitted, and removes the rest.</summary>

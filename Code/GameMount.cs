@@ -917,8 +917,8 @@ public sealed class GameMount : BaseGameMount
 				beam.Set( "Color", streak ?? Texture.White );
 				SetSurfaceDefaults( beam, null );
 				beam.Set( "g_vColorTint", new Color( 1f, 0.08f, 0.05f ) );
-				beam.Set( "g_flOpacityScale", streak is null ? 0.18f : 0.5f );
-				beam.Set( "g_flSelfIllumScale", 2f );
+				beam.Set( "g_flOpacityScale", streak is null ? 0.1f : 0.3f );
+				beam.Set( "g_flSelfIllumScale", 0.5f );
 				return beam;
 			}
 		}

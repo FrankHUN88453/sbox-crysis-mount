@@ -18,6 +18,12 @@ public sealed class MovieScreen
 	/// <summary>Hold the movie as it stands instead of playing it on: for a picture that is costly to paint and has no need to move.</summary>
 	public bool Still { get; set; }
 
+	/// <summary>The part of the screen the picture last painted anything into; null before it is painted or when it is empty.</summary>
+	public Rect? Ink { get; private set; }
+
+	/// <summary>The middle of the clear part the picture leaves inside itself, when it leaves one.</summary>
+	public Vector2? Opening { get; private set; }
+
 	MovieRaster _raster;
 	Texture _texture;
 	bool _stale = true;
@@ -74,6 +80,29 @@ public sealed class MovieScreen
 			float sx = width / ( stage.Width * 20f ), sy = height / ( stage.Height * 20f );
 			_raster.Paint( Root, new Affine { A = sx, D = sy, Tx = -stage.Left * 20f * sx, Ty = -stage.Top * 20f * sy } );
 			_texture.Update( _raster.Pixels, 0, 0, width, height );
+
+			// Where the picture has anything in it, in pixels of the screen.
+			int x0 = width, y0 = height, x1 = -1, y1 = -1;
+			for ( int y = 0; y < height; y += 2 )
+				for ( int x = 0; x < width; x += 2 )
+				{
+					if ( _raster.Pixels[( y * width + x ) * 4 + 3] < 12 ) continue;
+					if ( x < x0 ) x0 = x;
+					if ( x > x1 ) x1 = x;
+					if ( y < y0 ) y0 = y;
+					if ( y > y1 ) y1 = y;
+				}
+			Ink = x1 < 0 ? null : new Rect( screen.Left + x0, screen.Top + y0, x1 - x0 + 2, y1 - y0 + 2 );
+
+			// The middle of whatever the picture leaves open inside itself, such as the round of a scope.
+			double sumX = 0, sumY = 0; long open = 0;
+			for ( int y = y0; y <= y1; y += 2 )
+				for ( int x = x0; x <= x1; x += 2 )
+				{
+					if ( _raster.Pixels[( y * width + x ) * 4 + 3] >= 12 ) continue;
+					sumX += x; sumY += y; open++;
+				}
+			Opening = open < 50 ? null : new Vector2( screen.Left + (float)( sumX / open ), screen.Top + (float)( sumY / open ) );
 			_stale = false;
 			_sincePaint = 0f;
 		}

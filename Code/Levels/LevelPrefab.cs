@@ -56,6 +56,12 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 		/// <summary>Whether the level means it to be pushed about rather than to stand fixed.</summary>
 		public bool Loose;
 
+		/// <summary>Degrees a second the level keeps it turning about the game's own axes; zero for nearly everything.</summary>
+		public System.Numerics.Vector3 Spin;
+
+		/// <summary>The game's own account of how it behaves, when it gives one.</summary>
+		public PropInfo Info;
+
 		/// <summary>What the level says it weighs, in kilograms; zero when it does not say.</summary>
 		public float Mass;
 	}
@@ -125,7 +131,8 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 			float climb = Math.Clamp( MathF.Sin( ( hour - 6f ) / 12f * MathF.PI ), 0.15f, 1f );
 			float height = MathF.Asin( climb );
 			var lying = Numbers( mission?.Descendants( "Lighting" ).FirstOrDefault()?.Get( "SunVector" ) );
-			var flat = lying.Length == 3 ? new System.Numerics.Vector2( lying[0], lying[1] ) : new System.Numerics.Vector2( -0.6f, 0.8f );
+			// The vector points from the ground towards the sun; light travels the other way.
+			var flat = lying.Length == 3 ? new System.Numerics.Vector2( -lying[0], -lying[1] ) : new System.Numerics.Vector2( -0.6f, 0.8f );
 			flat = flat.Length() > 0.01f ? System.Numerics.Vector2.Normalize( flat ) : new System.Numerics.Vector2( -0.6f, 0.8f );
 			var falls = new System.Numerics.Vector3( flat.X * MathF.Cos( height ), flat.Y * MathF.Cos( height ), -MathF.Sin( height ) );
 
@@ -146,10 +153,12 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 			var high = Shade( "Fog color (top)", low );
 			var hazeShade = ( low + high ) * 0.5f;
 			float thick = Math.Clamp( Amount( "Volumetric fog: Global density", 0.1f ), 0.02f, 0.6f );
-			haze.Color = hazeShade.WithAlpha( Math.Clamp( 0.35f + thick * 2.5f, 0.3f, 0.9f ) );
-			haze.StartDistance = 1500f;
-			haze.EndDistance = Math.Clamp( Amount( "Volumetric fog: Ramp end", 8000f ), 1500f, 12000f ) * GameMount.Scale * 0.4f;
-			haze.FalloffExponent = 1.3f;
+			// Morning air over the sea is thick: lightened towards white, it closes in well before the far shore.
+			hazeShade = Color.Lerp( hazeShade, Color.White, 0.35f );
+			haze.Color = hazeShade.WithAlpha( Math.Clamp( 0.55f + thick * 2.5f, 0.5f, 0.95f ) );
+			haze.StartDistance = 800f;
+			haze.EndDistance = Math.Clamp( Amount( "Volumetric fog: Ramp end", 8000f ), 1500f, 12000f ) * GameMount.Scale * 0.2f;
+			haze.FalloffExponent = 1.1f;
 			haze.Height = Math.Clamp( Amount( "Volumetric fog: Atmosphere height", 800f ), 100f, 3000f ) * GameMount.Scale;
 			haze.VerticalFalloffExponent = 1f;
 			// Kept low, so that what faces away from the sun stays dark and distant slopes keep their shape.
@@ -194,26 +203,60 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				go.AddComponent<ModelRenderer>().Model = model;
 				go.AddComponent<ModelCollider>().Model = model;
 
-				// Small loose things can be shoved and knocked over; they rest until something touches them.
+				// How the thing behaves is the game's own account of it: whether it can be moved and what it weighs,
+				// what it takes to destroy and what happens then, whether it leaks when holed.
+				var info = item.Info ?? new PropInfo();
 				var extent = model.Bounds.Size * go.LocalScale;
-				if ( item.Loose && MathF.Max( extent.x, MathF.Max( extent.y, extent.z ) ) < 110f )
+				float longest = MathF.Max( extent.x, MathF.Max( extent.y, extent.z ) );
+				bool movable = item.Info is null ? item.Loose : info.RigidBody;
+
+				// Only models small enough to have a hull of their own can be set moving.
+				if ( movable && longest < 230f )
 				{
 					var rigid = go.AddComponent<Rigidbody>();
 					rigid.StartAsleep = true;
 
-					// The level says what each thing weighs; without that the weight guessed from its size stands.
-					if ( item.Mass > 0f ) rigid.MassOverride = Math.Clamp( item.Mass, 0.5f, 5000f );
+					// A stated weight is used as it is; a density is turned into one by how much room the thing takes up,
+					// reckoning that it fills about a third of the box around it.
+					float volume = extent.x * extent.y * extent.z / ( GameMount.Scale * GameMount.Scale * GameMount.Scale );
+					float mass = info.Mass > 0f ? info.Mass : item.Mass > 0f ? item.Mass : info.Density > 0f ? info.Density * volume * 0.33f : 0f;
+					if ( mass > 0f ) rigid.MassOverride = Math.Clamp( mass, 0.5f, 5000f );
 					go.AddComponent<Items.Loose>();
 				}
 
-				// Whatever the game made breakable carries its broken state with it.
-				if ( Host.BrokenParts( item.Model ).Count > 0 )
+				if ( info.MaxLeaks > 0 )
+				{
+					var leaky = go.AddComponent<Items.Leaky>();
+					leaky.MaxLeaks = info.MaxLeaks;
+					leaky.Push = MathF.Max( info.LeakPush, 10f );
+					leaky.Seconds = info.LeakSeconds;
+					leaky.Effect = info.LeakEffect;
+				}
+
+				// It can be destroyed if the game gives it health, or if its model carries a broken state.
+				bool carriesBroken = Host.BrokenParts( item.Model ).Count > 0;
+				if ( info.Health > 0f || carriesBroken )
 				{
 					var breakable = go.AddComponent<Items.Breakable>();
 					breakable.File = item.Model;
-					breakable.Health = Math.Clamp( extent.Length * 0.6f, 15f, 120f );
-					breakable.Explosive = item.Model.Contains( "explosive", StringComparison.OrdinalIgnoreCase ) || item.Model.Contains( "fuel", StringComparison.OrdinalIgnoreCase );
+					breakable.Health = info.Health > 0f ? info.Health * DamageScale : Math.Clamp( extent.Length * 0.6f, 15f, 120f );
+					breakable.Threshold = info.DamageThreshold * DamageScale;
+					breakable.BulletProof = info.BulletProof;
+					breakable.BlastProof = info.BlastProof;
+					breakable.Explosive = info.Explodes && info.BlastRadius > 0.5f;
+					breakable.BlastRadius = Math.Clamp( info.BlastRadius, 1f, 25f ) * GameMount.Scale;
+					breakable.BlastDamage = info.BlastDamage * DamageScale;
+					breakable.BlastEffect = info.BlastEffect;
+					breakable.Fuse = info.BlastDelay;
+					breakable.BurnEffect = info.BurnEffect;
+					breakable.DebrisLife = info.DebrisLife;
+					if ( info.DestroyedModel.Length > 0 && Host.FileExists( info.DestroyedModel ) )
+						breakable.DestroyedModel = Host.AssetPath( GameMount.ModelPath( info.DestroyedModel ) );
 				}
+
+				// The game's axes seen through the axis swap: its forward is forward here, its right is the other way from left.
+				if ( item.Spin != System.Numerics.Vector3.Zero )
+					go.AddComponent<Items.Spinner>().Speed = new Vector3( item.Spin.Y, -item.Spin.X, item.Spin.Z );
 
 				count++;
 			}
@@ -428,10 +471,21 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 		var libraries = new Dictionary<string, Dictionary<string, string>>( StringComparer.OrdinalIgnoreCase );
 		var found = new List<Placed>();
 
+		// The level's script keeps some objects turning: it names the object and gives degrees a second about each axis.
+		var turning = new Dictionary<string, System.Numerics.Vector3>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var node in mission.Descendants( "Node" ) )
+		{
+			if ( node.Get( "Class" ) != "Movement:RotateEntity" || node.Get( "EntityGUID_64" ) is not { Length: > 0 } who ) continue;
+			var inputs = node.Child( "Inputs" );
+			if ( inputs is null || inputs.Get( "Paused", "0" ) != "0" ) continue;
+			turning[who] = Vector( inputs.Get( "Speed" ), System.Numerics.Vector3.Zero );
+		}
+
 		foreach ( var entity in mission.Descendants( "Entity" ) )
 		{
 			string model = entity.Get( "Geometry" ) ?? entity.Child( "Properties" )?.Get( "object_Model" );
 			float kindMass = 0f;
+			PropInfo kindInfo = null;
 
 			if ( string.IsNullOrEmpty( model ) )
 			{
@@ -444,6 +498,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 						libraries[library] = kinds = ReadLibrary( library );
 					kinds.TryGetValue( kind[( dot + 1 )..], out model );
 					_kindMasses.TryGetValue( kind, out kindMass );
+					_kindInfo.TryGetValue( kind, out kindInfo );
 				}
 			}
 
@@ -462,6 +517,11 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 			// What a thing weighs is usually said once, for its kind, rather than each place it stands.
 			if ( item.Mass <= 0f ) item.Mass = kindMass;
+			if ( entity.Get( "EntityGuid" ) is { Length: > 0 } guid && turning.TryGetValue( guid, out var spin ) ) item.Spin = spin;
+
+			// The kind of object says how it behaves; the placed object may overrule parts of that.
+			var own = entity.Child( "Properties" );
+			if ( kindInfo is not null || own is not null ) item.Info = PropInfo.Read( own, kindInfo );
 
 			// Rotations are written with the scalar part first.
 			var q = Numbers( entity.Get( "Rotate" ) );
@@ -475,6 +535,10 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 	/// <summary>Weights the game gives its kinds of object, by the full name of the kind.</summary>
 	readonly Dictionary<string, float> _kindMasses = new( StringComparer.OrdinalIgnoreCase );
+	readonly Dictionary<string, PropInfo> _kindInfo = new( StringComparer.OrdinalIgnoreCase );
+
+	/// <summary>The game counts damage and health on a larger scale than weapons deal here; both are brought down alike.</summary>
+	const float DamageScale = 0.35f;
 
 	Dictionary<string, string> ReadLibrary( string library )
 	{
@@ -490,6 +554,15 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				string model = kind.Child( "Properties" )?.Get( "object_Model" );
 				string name = kind.Get( "Name" );
 				if ( !string.IsNullOrEmpty( model ) && !string.IsNullOrEmpty( name ) ) kinds[name] = model;
+
+				if ( !string.IsNullOrEmpty( name ) && kind.Child( "Properties" ) is { } described )
+				{
+					var info = PropInfo.Read( described );
+					_kindInfo[$"{library}.{name}"] = info;
+
+					// Kinds that name their model in another way than the usual one are found through this too.
+					if ( string.IsNullOrEmpty( model ) && info.Model.Length > 0 ) kinds[name] = info.Model;
+				}
 
 				float mass = kind.Child( "Properties" )?.Child( "Physics" )?.GetFloat( "Mass", 0f ) ?? 0f;
 				if ( mass > 0f && !string.IsNullOrEmpty( name ) ) _kindMasses[$"{library}.{name}"] = mass;

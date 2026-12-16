@@ -242,6 +242,9 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 		var batches = new Dictionary<Material, Batch>();
 		var collisionVertices = new List<Vector3>();
 		var collisionIndices = new List<int>();
+		var collisionKinds = new List<byte>();
+		var kinds = new List<string>();
+		var kindCounts = new List<int>();
 		var bounds = new BBox();
 		bool any = false;
 
@@ -263,6 +266,12 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 
 				if ( !batches.TryGetValue( material, out var batch ) ) batches[material] = batch = new Batch();
 
+				// What each face is made of goes with it, so a hit leaves the right mark and makes the right sound.
+				string made = H.SurfaceKind( _file, cgf.MaterialName, subset.MaterialId );
+				int kind = kinds.IndexOf( made );
+				if ( kind < 0 && kinds.Count < 250 ) { kind = kinds.Count; kinds.Add( made ); kindCounts.Add( 0 ); }
+				if ( kind < 0 ) kind = 0;
+
 				int end = Math.Min( subset.FirstIndex + subset.IndexCount, part.Indices.Length );
 				for ( int i = subset.FirstIndex; i + 2 < end; i += 3 )
 				{
@@ -277,6 +286,8 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 					collisionIndices.Add( collisionBase + a );
 					collisionIndices.Add( collisionBase + b );
 					collisionIndices.Add( collisionBase + c );
+					collisionKinds.Add( (byte)kind );
+					kindCounts[kind]++;
 					partDrawn = true;
 				}
 			}
@@ -354,10 +365,21 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 			float length = MathF.Max( bounds.Size.x, MathF.Max( bounds.Size.y, bounds.Size.z ) ) / GameMount.Scale;
 			if ( length > SceneryLength )
 			{
-				builder.AddCollisionMesh( collisionVertices, collisionIndices );
+				var surfaces = kinds.Select( x => Surface.FindByName( x ) ?? Surface.FindByName( "default" ) ).ToList();
+				if ( surfaces.Count > 0 && surfaces.All( x => x is not null ) )
+				{
+					foreach ( var surface in surfaces ) builder.AddSurface( surface );
+					builder.AddCollisionMesh( collisionVertices, collisionIndices, collisionKinds );
+				}
+				else
+				{
+					builder.AddCollisionMesh( collisionVertices, collisionIndices );
+				}
 			}
 			else
 			{
+				// A single solid shape is all of one stuff: whatever most of the thing is made of.
+				if ( kinds.Count > 0 ) builder.WithSurface( kinds[kindCounts.IndexOf( kindCounts.Max() )] );
 				builder.AddCollisionHull( HullPoints( collisionVertices ) );
 				// A guess for when nothing says what it weighs: most things fill only a part of the box around them
 				// and are hollow besides. Clamped so nothing is weightless or immovable.

@@ -86,7 +86,7 @@ public sealed class MountedRocket : Component
 			float share = Math.Clamp( 1f - distance / radius, 0.1f, 1f );
 
 			var target = touched.Components.Get<Component.IDamageable>( FindMode.EverythingInSelfAndAncestors );
-			target?.OnDamage( new DamageInfo( damage * share, instigator, source ) { Position = position } );
+			target?.OnDamage( new DamageInfo( damage * share, instigator, source ) { Position = position, Origin = position, IsExplosion = true } );
 
 			touched.Components.Get<Items.Loose>( FindMode.EverythingInSelfAndAncestors )?.Release();
 			var body = touched.Components.Get<Rigidbody>( FindMode.EverythingInSelfAndAncestors );

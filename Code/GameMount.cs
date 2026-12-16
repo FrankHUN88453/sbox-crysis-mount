@@ -447,6 +447,66 @@ public sealed class GameMount : BaseGameMount
 		return material;
 	}
 
+	readonly ConcurrentDictionary<string, string> _surfaceKinds = new();
+
+	/// <summary>
+	/// What this engine calls the stuff a sub material is made of, going by what the game's material says it is.
+	/// That decides the mark a bullet leaves, the sound of a knock or a step, and how it slides.
+	/// </summary>
+	public string SurfaceKind( string modelFile, string materialName, int subMaterial )
+	{
+		string mtl = FindMaterialFile( modelFile, materialName );
+		if ( mtl is null ) return "default";
+
+		return _surfaceKinds.GetOrAdd( $"{mtl}#{subMaterial}", _ =>
+		{
+			try
+			{
+				var root = MaterialFile( mtl );
+				var node = root;
+				var subs = root?.Child( "SubMaterials" );
+				if ( subs is not null && subs.Children.Count > 0 )
+					node = subs.Children[Math.Clamp( subMaterial, 0, subs.Children.Count - 1 )];
+
+				// The material says outright what it is; where it doesn't, its name and its picture's usually do.
+				string said = node?.Get( "SurfaceType", "" ) ?? "";
+				string found = SurfaceFor( said );
+				if ( found is not null ) return found;
+
+				string picture = "";
+				foreach ( var texture in node?.Child( "Textures" )?.Children ?? new List<XmlNode>() )
+					if ( texture.Get( "Map", "" ) == "Diffuse" ) picture = texture.Get( "File", "" );
+				return SurfaceFor( $"{node?.Get( "Name", "" )} {picture}" ) ?? SurfaceFor( mtl ) ?? "default";
+			}
+			catch ( Exception )
+			{
+				return "default";
+			}
+		} );
+	}
+
+	static readonly (string Word, string Surface)[] SurfaceWords =
+	{
+		("glass", "glass"), ("window", "glass"), ("flesh", "flesh"), ("rubber", "rubber"), ("tire", "rubber"), ("tyre", "rubber"),
+		("cardboard", "cardboard"), ("carton", "cardboard"), ("paper", "cardboard"),
+		("fabric", "fabric"), ("cloth", "fabric"), ("canvas", "fabric"), ("tarp", "fabric"), ("mattress", "fabric"), ("sandbag", "fabric"), ("rope", "fabric"),
+		("plastic", "plastic"), ("ceramic", "ceramic"), ("porcelain", "ceramic"),
+		("metal", "metal"), ("steel", "metal"), ("iron", "metal"), ("rust", "metal"), ("alumin", "metal"), ("barrel", "metal"), ("pipe", "metal"), ("corrugated", "metal"), ("chrome", "metal"),
+		("wood", "wood"), ("plank", "wood"), ("bamboo", "wood"), ("crate", "wood"), ("trunk", "wood"), ("bark", "wood"), ("log", "wood"),
+		("grass", "grass"), ("leaf", "grass"), ("leaves", "grass"), ("vegetation", "grass"), ("bush", "grass"), ("fern", "grass"),
+		("sand", "dirt"), ("soil", "dirt"), ("mud", "dirt"), ("dirt", "dirt"),
+	};
+
+	static string SurfaceFor( string words )
+	{
+		if ( string.IsNullOrWhiteSpace( words ) ) return null;
+		foreach ( var (word, surface) in SurfaceWords )
+			if ( words.Contains( word, StringComparison.OrdinalIgnoreCase ) ) return surface;
+
+		// Stone and concrete have no kind of their own here; the plain one is as hard and leaves the same mark.
+		return words.Contains( "rock", StringComparison.OrdinalIgnoreCase ) || words.Contains( "concrete", StringComparison.OrdinalIgnoreCase ) || words.Contains( "stone", StringComparison.OrdinalIgnoreCase ) ? "default" : null;
+	}
+
 	/// <summary>The levels the installed game has, by folder name.</summary>
 	public IEnumerable<string> LevelNames()
 	{
@@ -637,6 +697,10 @@ public sealed class GameMount : BaseGameMount
 			material.Set( "Color", surface ?? Texture.White );
 			SetSurfaceDefaults( material, relief );
 
+			// The layering doubles what it multiplies; halving the ground's own picture first leaves the two simply
+			// multiplied, so pale sand keeps its shading instead of burning out to white.
+			material.Set( "g_vColorTint", new Color( 0.62f, 0.62f, 0.62f ) );
+
 			material.Set( "Detail", cover );
 			material.Set( "g_tDetail", cover );
 			material.Set( "TextureDetail", cover );
@@ -779,6 +843,7 @@ public sealed class GameMount : BaseGameMount
 	Material CreateMaterial( XmlNode node, string key )
 	{
 		string shader = node.Get( "Shader", "Illum" );
+		ShaderUse.AddOrUpdate( shader, key, ( _, seen ) => seen.Length > 400 ? seen : seen + " | " + key );
 		if ( shader.Equals( "Nodraw", StringComparison.OrdinalIgnoreCase ) ) return null;
 
 		// Light beams are planes the game lights up with a shader of its own; drawn plainly they are white slabs.
@@ -803,20 +868,21 @@ public sealed class GameMount : BaseGameMount
 			}
 		}
 
-		string diffuse = null, bump = null;
+		string diffuse = null, bump = null, named = "";
 		var textures = node.Child( "Textures" );
 		if ( textures is not null )
 		{
 			foreach ( var texture in textures.ChildrenNamed( "Texture" ) )
 			{
 				string map = texture.Get( "Map", "" );
-				if ( map.Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) diffuse = ResolveTexture( texture.Get( "File" ) );
+				if ( map.Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) { named = texture.Get( "File" ) ?? ""; diffuse = ResolveTexture( named ); }
 				else if ( map.Equals( "Bumpmap", StringComparison.OrdinalIgnoreCase ) || map.Equals( "Normal", StringComparison.OrdinalIgnoreCase ) ) bump = ResolveTexture( texture.Get( "File" ) );
 			}
 		}
 
 		var color = diffuse is null ? null : LoadTexture( diffuse, false );
 		var normal = bump is null ? null : LoadTexture( bump, true );
+		if ( color is null ) Unpictured[key] = $"shader {shader}; named '{named}'; found '{diffuse}'; colour {node.Get( "Diffuse" )}";
 
 		float opacity = node.GetFloat( "Opacity", 1f );
 		float alphaTest = node.GetFloat( "AlphaTest", 0f );
@@ -835,11 +901,44 @@ public sealed class GameMount : BaseGameMount
 		lock ( _createLock )
 		{
 			var material = Material.Create( AssetPath( "materials/" + key ), "shaders/complex.shader" );
-			if ( alphaTest > 0f ) material.SetFeature( "F_ALPHA_TEST", 1 );
+			// Each of the game's shaders stands for a kind of stuff, and each kind is shown in its own way:
+			// glass is seen through, leaves are cut out by their picture, cloth and skin are dull, metal gleams.
+			bool glass = shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase );
+			bool leaves = shader.Equals( "Vegetation", StringComparison.OrdinalIgnoreCase );
+			bool soft = shader.Equals( "Cloth", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Humanskin", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Hair", StringComparison.OrdinalIgnoreCase );
+
+			if ( glass ) material.SetFeature( "F_TRANSLUCENT", 1 );
+			else if ( alphaTest > 0f ) material.SetFeature( "F_ALPHA_TEST", 1 );
 			else if ( opacity < 0.995f || overlay ) material.SetFeature( "F_TRANSLUCENT", 1 );
 
 			material.Set( "Color", color ?? Texture.White );
 			SetSurfaceDefaults( material, normal );
+
+			if ( glass )
+			{
+				// Glass keeps whatever colour it has and lets the rest through; smooth, so it catches the light.
+				material.Set( "Roughness", Grey( 32 ) );
+				material.Set( "g_vColorTint", color is null ? tint : new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) ) );
+				material.Set( "g_flOpacityScale", Math.Clamp( opacity < 0.995f ? opacity : 0.4f, 0.2f, 0.75f ) );
+				return material;
+			}
+
+			if ( soft ) material.Set( "Roughness", Grey( 232 ) );
+
+			// Some materials say they glow in a colour of their own; here that is a faint even glow in that colour.
+			var extras = node.Child( "PublicParams" );
+			if ( extras is not null && extras.Attributes.ContainsKey( "SparksColor" ) )
+			{
+				var glow = ParseColor( extras.Get( "SparksColor" ) );
+				float brightest = MathF.Max( glow.r, MathF.Max( glow.g, glow.b ) );
+				if ( brightest > 0.02f )
+				{
+					material.SetFeature( "F_SELF_ILLUM", 1 );
+					material.Set( "SelfIllumMask", Grey( 72 ) );
+					material.Set( "g_vSelfIllumTint", new Color( glow.r / brightest, glow.g / brightest, glow.b / brightest ) );
+					material.Set( "g_flSelfIllumScale", Math.Clamp( 0.4f + extras.GetFloat( "SparksMultiplier", 5f ) * 0.04f, 0.4f, 1.4f ) );
+				}
+			}
 
 			// How much like metal a surface is comes from what the game's material says of it: its shader,
 			// how strongly it reflects and how tight its highlight is.
@@ -850,7 +949,7 @@ public sealed class GameMount : BaseGameMount
 			bool weapon = key.Contains( "/weapons/", StringComparison.OrdinalIgnoreCase );
 
 			float metalness = metal ? 0.85f : weapon ? Math.Clamp( 0.25f + reflects * 0.6f, 0f, 0.8f ) : 0f;
-			if ( metalness > 0f || tight > 0.05f )
+			if ( !soft && !leaves && ( metalness > 0f || tight > 0.05f ) )
 			{
 				material.Set( "g_flMetalness", metalness );
 				byte rough = (byte)Math.Clamp( 255f * ( 0.85f - tight * 0.6f - ( metal || weapon ? 0.15f : 0f ) ), 50f, 230f );
@@ -864,10 +963,21 @@ public sealed class GameMount : BaseGameMount
 			else if ( tint.r < 0.98f || tint.g < 0.98f || tint.b < 0.98f )
 				material.Set( "g_vColorTint", new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) ) );
 			if ( alphaTest > 0f ) material.Set( "g_flAlphaTestReference", alphaTest );
+
+			// Leaves are single sheets seen from both sides, and so is anything the game marks as two sided:
+			// drawn from the front only, a crown seen from below is half missing.
+			bool sheet = ( flags & 0x2 ) != 0 || node.Get( "StringGenMask", "" ).Contains( "%LEAVES", StringComparison.OrdinalIgnoreCase );
+			if ( sheet ) material.SetFeature( "F_RENDER_BACKFACES", 1 );
 			if ( opacity < 0.995f ) material.Set( "g_flOpacityScale", MathF.Max( opacity, 0.9f ) );
 			return material;
 		}
 	}
+
+	/// <summary>Materials that ended up with no picture, and what their files said: for finding out why something shows white.</summary>
+	public readonly ConcurrentDictionary<string, string> Unpictured = new();
+
+	/// <summary>Which of the game's shaders the materials seen so far ask for, with a few of the materials that do.</summary>
+	public readonly ConcurrentDictionary<string, string> ShaderUse = new( StringComparer.OrdinalIgnoreCase );
 
 	readonly Dictionary<byte, Texture> _greys = new();
 

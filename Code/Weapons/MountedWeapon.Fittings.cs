@@ -190,6 +190,13 @@ public sealed partial class MountedWeapon
 
 				// A magazine is handled during a reload, so it turns with its own bone.
 				var own = always ? renderer.Model.Bones.GetBone( Bone( entry ) ) : null;
+				if ( own is not null && SeatOnBone )
+				{
+					// The part was modelled about its own mounting point, so it simply sits on its bone and goes where that goes.
+					shown.WorldRotation = bone.Rotation;
+					continue;
+				}
+
 				if ( own is not null )
 				{
 					// How it sits on the weapon is learned while the weapon is simply held: there it faces the way
@@ -241,6 +248,9 @@ public sealed partial class MountedWeapon
 	}
 
 	/// <summary>Which way a bone faces in the model's own pose.</summary>
+	/// <summary>Whether a built in part takes its facing straight from its bone. Off falls back to the facing learned at rest.</summary>
+	public static bool SeatOnBone { get; set; } = true;
+
 	static Rotation BindRotation( BoneCollection.Bone bone )
 	{
 		var rotation = bone.LocalTransform.Rotation;

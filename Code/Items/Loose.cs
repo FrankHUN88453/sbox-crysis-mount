@@ -51,6 +51,10 @@ public sealed class Loose : Component, Component.ICollisionListener, Component.I
 	{
 		if ( IsProxy ) return;
 
+		// A container under pressure springs a leak where a bullet goes in.
+		if ( !damage.IsExplosion && damage.Position != default )
+			Components.Get<Leaky>()?.Hole( damage.Position, damage.Origin == default ? damage.Position + Vector3.Up : damage.Origin );
+
 		// Something that can also break takes the hit itself: it knows whether this one finishes it.
 		var breakable = Components.Get<Breakable>();
 		if ( breakable.IsValid() )

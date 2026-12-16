@@ -216,6 +216,7 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 							armsRenderer.BoneMergeTarget = skinned;
 							armsRenderer.RenderOptions.Game = false;
 							armsRenderer.RenderOptions.Overlay = true;
+							arms.AddComponent<Suit.ArmsLook>().File = ArmsFile;
 						}
 					}
 				}

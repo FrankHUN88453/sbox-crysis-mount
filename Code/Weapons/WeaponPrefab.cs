@@ -125,6 +125,14 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 			weapon.TrailEffect = _definition.TrailEffect;
 			weapon.BlastEffect = _definition.BlastEffect;
 			weapon.BlastSound = _definition.BlastSound;
+			// Which of the mount's crosshairs suits it, going by what kind of weapon its numbers describe.
+			weapon.CrosshairStyle = _definition.ProjectileSpeed > 0f ? "box"
+				: _definition.Pellets > 1 ? "ring"
+				: _definition.HoldType == WeaponHolds.Pistol ? "dot"
+				: _definition.RoundsPerMinute < 150f ? "fine"
+				: _definition.RoundsPerMinute > 850f ? "wide"
+				: "cross";
+			weapon.CrosshairGap = Math.Clamp( 4f + _definition.Spread * 2.5f, 4f, 26f );
 			weapon.MuzzleEffect = _definition.MuzzleEffect;
 			weapon.MuzzleBone = _definition.MuzzleBone;
 			weapon.ShellEffect = _definition.ShellEffect;

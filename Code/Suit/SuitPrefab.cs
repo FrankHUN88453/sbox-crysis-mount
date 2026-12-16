@@ -1,63 +1,79 @@
+using System.Linq;
 using Sandbox;
 using Sandbox.Mounting;
 
 namespace CrysisMount.Suit;
 
 /// <summary>
-/// Lying in the world, this puts an exo suit on the first player to walk into it.
+/// The exo suit as something carried: nobody has one until they ask for it. It sits among the weapons,
+/// and while it is in someone's inventory they wear it; dropping it takes it off again.
 /// </summary>
-[Title( "Exo Suit Pickup" ), Category( "Crysis Mount" ), Icon( "shield" )]
-public sealed class ExoSuitPickup : Component
+[Title( "Exo Suit Item" ), Category( "Crysis Mount" ), Icon( "shield" )]
+public sealed class ExoSuitItem : BaseInventoryItem
 {
-	/// <summary>How close a player's feet have to come.</summary>
-	[Property] public float Reach { get; set; } = 50f;
-
-	protected override void OnFixedUpdate()
+	protected override void OnAdded( BaseInventoryComponent inventory )
 	{
-		if ( IsProxy ) return;
+		base.OnAdded( inventory );
+		SetWorn( Wearer( inventory ), true );
+	}
 
-		var player = Items.SupplyPickup.Nearby( this, Reach );
-		if ( player is null ) return;
+	protected override void OnRemoved( BaseInventoryComponent inventory )
+	{
+		SetWorn( Wearer( inventory ), false );
+		base.OnRemoved( inventory );
+	}
 
-		Give( player.GameObject );
-		GameObject.Destroy();
+	static GameObject Wearer( BaseInventoryComponent inventory )
+	{
+		if ( !inventory.IsValid() ) return null;
+		var player = inventory.GameObject.Components.Get<PlayerController>( FindMode.EverythingInSelfAndAncestors );
+		return player.IsValid() ? player.GameObject : inventory.GameObject;
 	}
 
 	[Rpc.Broadcast]
-	static void Give( GameObject player )
+	static void SetWorn( GameObject player, bool worn )
 	{
-		// Each client runs its own player's suit, so it is the wearer's client that creates it.
+		// Each client runs its own player's suit, so it is the wearer's client that puts it on or takes it off.
 		if ( !player.IsValid() || player.IsProxy ) return;
-		ExoSuit.Equip( player );
+
+		if ( worn )
+		{
+			ExoSuit.Equip( player );
+			return;
+		}
+
+		var suit = player.Components.Get<ExoSuit>();
+		if ( suit.IsValid() ) suit.Destroy();
 	}
 }
 
 /// <summary>
-/// The suit as something to spawn: a case to walk into.
+/// The suit as something to ask for, listed with the weapons.
 /// </summary>
 public sealed class SuitPrefab : ResourceLoader<GameMount>
 {
 	/// <summary>
-	/// What the pickup looks like - the first of these the installed game has.
+	/// What the item looks like lying in the world and in the list - the first of these the installed game has.
 	/// </summary>
-	static readonly string[] Cases =
+	static readonly string[] Looks =
 	{
+		"objects/characters/human/us/nanosuit/nanosuit_us.chr",
+		"objects/characters/human/us/nanosuit/nanosuit_us_upper.chr",
 		"objects/library/storage/crates/crate_plastic/crate_plastic_a.cgf",
 		"objects/library/storage/military/ammo_box_small.cgf",
-		"objects/library/props/misc/ammo_boxes/ammo_box_small.cgf",
 	};
 
 	public static void Add( MountContext context )
 	{
 		var loader = new SuitPrefab();
-		loader.Tags.Add( "item" );
-		context.Add( ResourceType.PrefabFile, "items/exosuit.prefab", loader );
+		loader.Tags.Add( "weapon" );
+		context.Add( ResourceType.PrefabFile, "weapons/exosuit.prefab", loader );
 	}
 
 	protected override object Load()
 	{
 		string modelPath = null;
-		foreach ( var candidate in Cases )
+		foreach ( var candidate in Looks )
 		{
 			if ( !Host.FileExists( candidate ) ) continue;
 			modelPath = Host.AssetPath( GameMount.ModelPath( candidate ) );
@@ -73,6 +89,7 @@ public sealed class SuitPrefab : ResourceLoader<GameMount>
 		{
 			var root = new GameObject( false, "Exo Suit" );
 			root.NetworkMode = NetworkMode.Object;
+			root.Tags.Add( "nocollide_props" );
 
 			var size = new Vector3( 24f, 24f, 16f );
 			var center = Vector3.Up * 8f;
@@ -80,9 +97,12 @@ public sealed class SuitPrefab : ResourceLoader<GameMount>
 			if ( modelPath is not null )
 			{
 				var model = Model.Load( modelPath );
-				new GameObject( root, true, "Case" ).AddComponent<ModelRenderer>().Model = model;
-				size = model.Bounds.Size;
-				center = model.Bounds.Center;
+				if ( model.IsValid() && !model.IsError )
+				{
+					new GameObject( root, true, "Pickup model" ).AddComponent<ModelRenderer>().Model = model;
+					size = model.Bounds.Size;
+					center = model.Bounds.Center;
+				}
 			}
 
 			var solid = root.AddComponent<BoxCollider>();
@@ -90,7 +110,9 @@ public sealed class SuitPrefab : ResourceLoader<GameMount>
 			solid.Scale = size;
 			root.AddComponent<Rigidbody>();
 
-			root.AddComponent<ExoSuitPickup>().Reach = System.MathF.Max( size.x, size.y ) * 0.5f + 30f;
+			var item = root.AddComponent<ExoSuitItem>();
+			item.DisplayName = "Exo Suit";
+			item.PreferredSlot = 5;
 		}
 
 		return builder.Create();

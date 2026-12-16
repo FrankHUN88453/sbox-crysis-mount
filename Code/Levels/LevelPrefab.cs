@@ -55,6 +55,9 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 		/// <summary>Whether the level means it to be pushed about rather than to stand fixed.</summary>
 		public bool Loose;
+
+		/// <summary>What the level says it weighs, in kilograms; zero when it does not say.</summary>
+		public float Mass;
 	}
 
 	protected override object Load()
@@ -109,10 +112,11 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 			sun.AddComponent<AmbientLight>().Color = new Color( 0.13f, 0.16f, 0.2f );
 
 			// The game draws its sky from the time of day rather than from a picture; this engine's own day sky stands in.
+			// It goes on an object of its own: on the sun's it would be tipped over with the sun.
 			var sky = Material.Load( "materials/skybox/skybox_day_01.vmat" );
 			if ( sky.IsValid() )
 			{
-				var skyBox = sun.AddComponent<SkyBox2D>();
+				var skyBox = new GameObject( root, true, "Sky" ).AddComponent<SkyBox2D>();
 				skyBox.SkyMaterial = sky;
 				skyBox.SkyIndirectLighting = true;
 			}
@@ -150,7 +154,11 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				var extent = model.Bounds.Size * go.LocalScale;
 				if ( item.Loose && MathF.Max( extent.x, MathF.Max( extent.y, extent.z ) ) < 110f )
 				{
-					go.AddComponent<Rigidbody>().StartAsleep = true;
+					var rigid = go.AddComponent<Rigidbody>();
+					rigid.StartAsleep = true;
+
+					// The level says what each thing weighs; without that the weight guessed from its size stands.
+					if ( item.Mass > 0f ) rigid.MassOverride = Math.Clamp( item.Mass, 0.5f, 5000f );
 					go.AddComponent<Items.Loose>();
 				}
 
@@ -267,6 +275,23 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 					var go = new GameObject( Group( plant.Position, file, model ), true, System.IO.Path.GetFileNameWithoutExtension( file ) );
 					go.LocalPosition = GameMount.ToScene( plant.Position - origin );
 					go.LocalRotation = Rotation.FromYaw( plant.Angle );
+
+					// Grass and other ground cover is made flat and wide; laid level on a slope one side of it hangs
+					// in the air. It is tipped to lie along the ground it stands on.
+					if ( file.Contains( "/ground_plants/", StringComparison.OrdinalIgnoreCase ) )
+					{
+						const float Span = 2.5f;
+						float? left = terrain.HeightAt( plant.Position.X - Span, plant.Position.Y ), right = terrain.HeightAt( plant.Position.X + Span, plant.Position.Y );
+						float? back = terrain.HeightAt( plant.Position.X, plant.Position.Y - Span ), front = terrain.HeightAt( plant.Position.X, plant.Position.Y + Span );
+						if ( left is not null && right is not null && back is not null && front is not null )
+						{
+							var slope = System.Numerics.Vector3.Normalize( new System.Numerics.Vector3( left.Value - right.Value, back.Value - front.Value, 2f * Span ) );
+							var up = GameMount.ToSceneDirection( slope );
+							var ahead = Rotation.FromYaw( plant.Angle ).Forward;
+							ahead = ( ahead - up * Vector3.Dot( ahead, up ) ).Normal;
+							if ( up.z > 0.5f && ahead.LengthSquared > 0.5f ) go.LocalRotation = Rotation.LookAt( ahead, up );
+						}
+					}
 					go.LocalScale = plant.Scale <= 0f ? 1f : plant.Scale;
 					go.AddComponent<ModelRenderer>().Model = model;
 
@@ -352,6 +377,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 		foreach ( var entity in mission.Descendants( "Entity" ) )
 		{
 			string model = entity.Get( "Geometry" ) ?? entity.Child( "Properties" )?.Get( "object_Model" );
+			float kindMass = 0f;
 
 			if ( string.IsNullOrEmpty( model ) )
 			{
@@ -363,6 +389,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 					if ( !libraries.TryGetValue( library, out var kinds ) )
 						libraries[library] = kinds = ReadLibrary( library );
 					kinds.TryGetValue( kind[( dot + 1 )..], out model );
+					_kindMasses.TryGetValue( kind, out kindMass );
 				}
 			}
 
@@ -376,7 +403,11 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				Position = Vector( entity.Get( "Pos" ), System.Numerics.Vector3.Zero ),
 				Scale = Vector( entity.Get( "Scale" ), System.Numerics.Vector3.One ),
 				Loose = entity.Get( "EntityClass" ) is "RigidBodyEx" or "PressurizedObject" or "BasicEntity" or "DestroyableObject",
+				Mass = entity.Child( "Properties" )?.Child( "Physics" )?.GetFloat( "Mass", 0f ) ?? 0f,
 			};
+
+			// What a thing weighs is usually said once, for its kind, rather than each place it stands.
+			if ( item.Mass <= 0f ) item.Mass = kindMass;
 
 			// Rotations are written with the scalar part first.
 			var q = Numbers( entity.Get( "Rotate" ) );
@@ -387,6 +418,9 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 		return found;
 	}
+
+	/// <summary>Weights the game gives its kinds of object, by the full name of the kind.</summary>
+	readonly Dictionary<string, float> _kindMasses = new( StringComparer.OrdinalIgnoreCase );
 
 	Dictionary<string, string> ReadLibrary( string library )
 	{
@@ -402,6 +436,9 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				string model = kind.Child( "Properties" )?.Get( "object_Model" );
 				string name = kind.Get( "Name" );
 				if ( !string.IsNullOrEmpty( model ) && !string.IsNullOrEmpty( name ) ) kinds[name] = model;
+
+				float mass = kind.Child( "Properties" )?.Child( "Physics" )?.GetFloat( "Mass", 0f ) ?? 0f;
+				if ( mass > 0f && !string.IsNullOrEmpty( name ) ) _kindMasses[$"{library}.{name}"] = mass;
 			}
 		}
 		catch ( Exception e )
@@ -422,11 +459,16 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 		// The level lists its kinds of ground in the order the terrain numbers them, each with the material
 		// whose picture gives that ground its grain up close.
 		var grains = new Dictionary<int, (string Material, float Scale)>();
+		var treads = new Dictionary<int, string>();
 		var types = levelData?.Child( "SurfaceTypes" );
 		if ( types is not null )
 		{
 			foreach ( var type in types.ChildrenNamed( "SurfaceType" ) )
-				grains[type.GetInt( "SurfaceTypeID", grains.Count )] = (type.Get( "DetailMaterial" ) ?? "", MathF.Max( type.GetFloat( "DetailScaleX", 1f ), 0.1f ));
+			{
+				int id = type.GetInt( "SurfaceTypeID", grains.Count );
+				grains[id] = (type.Get( "DetailMaterial" ) ?? "", MathF.Max( type.GetFloat( "DetailScaleX", 1f ), 0.1f ));
+				treads[id] = Tread( type.Get( "Name", "" ) + " " + type.Get( "DetailMaterial", "" ) );
+			}
 		}
 
 		// The colour pictures hold light as it is measured, not as a screen shows it; this table converts.
@@ -477,7 +519,45 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 		}
 
 		// Earth and plants are redder than they are blue; pictures that say otherwise have their channels the other way round.
+		// What it sounds like to walk on each kind of ground, in this engine's terms.
+		var underfoot = new List<string>();
+		var sounds = new List<Surface>();
+		byte Sound( int surface )
+		{
+			string name = treads.TryGetValue( surface, out var known ) ? known : "dirt";
+			int at = underfoot.IndexOf( name );
+			if ( at >= 0 ) return (byte)at;
+
+			var found = Surface.FindByName( name ) ?? Surface.FindByName( "dirt" ) ?? Surface.FindByName( "default" );
+			if ( found is null ) return 0;
+			underfoot.Add( name );
+			sounds.Add( found );
+			return (byte)( sounds.Count - 1 );
+		}
+
+		// Earth and plants are redder than they are blue; pictures that say otherwise have their channels the other
+		// way round. Decided once for the level, from the first picture with enough green in it to tell.
 		bool? swap = null;
+		foreach ( var picture in entries.Values.OrderByDescending( x => x.Size ) )
+		{
+			try
+			{
+				var data = picture.Read();
+				long red = 0, blue = 0, green = 0;
+				for ( int i = 8; i + 2 < data.Length; i += 3 * 97 )
+				{
+					if ( data[i + 1] <= data[i] || data[i + 1] <= data[i + 2] ) continue;
+					red += data[i];
+					blue += data[i + 2];
+					green++;
+				}
+
+				if ( green > 500 ) { swap = blue > red; break; }
+			}
+			catch ( Exception )
+			{
+			}
+		}
 
 		try
 		{
@@ -538,6 +618,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				var layers = new Dictionary<int, (List<Vertex> Vertices, List<int> Indices)>();
 				var solid = new List<Vector3>();
 				var solidIndices = new List<int>();
+				var solidSounds = new List<byte>();
 				var bounds = new BBox();
 				bool any = false;
 				float squareX = key.Column * square, squareY = key.Row * square;
@@ -549,6 +630,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 					if ( !layers.TryGetValue( sector.Surface, out var layer ) )
 						layers[sector.Surface] = layer = (new List<Vertex>(), new List<int>());
 					int first = layer.Vertices.Count, firstSolid = solid.Count;
+					byte tread = Sound( sector.Surface );
 
 					for ( int ix = 0; ix < n; ix++ )
 					{
@@ -586,6 +668,9 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 								layer.Indices.Add( first + corner );
 								solidIndices.Add( firstSolid + corner );
 							}
+
+							solidSounds.Add( tread );
+							solidSounds.Add( tread );
 						}
 					}
 
@@ -625,7 +710,16 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 						builder.AddMesh( mesh );
 					}
 
-					builder.AddCollisionMesh( solid, solidIndices );
+					if ( sounds.Count > 0 )
+					{
+						foreach ( var sound in sounds ) builder.AddSurface( sound );
+						builder.AddCollisionMesh( solid, solidIndices, solidSounds );
+					}
+					else
+					{
+						builder.AddCollisionMesh( solid, solidIndices );
+					}
+
 					models.Add( builder.Create() );
 				}
 			}
@@ -711,6 +805,19 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 			sea.AddComponent<SeaSound>().Shore = Host.AssetPath( candidate + ".vsnd" );
 			break;
 		}
+	}
+
+	/// <summary>Which of this engine's surfaces a kind of ground is nearest to, going by what the level calls it.</summary>
+	static string Tread( string described )
+	{
+		string name = described.ToLowerInvariant();
+		if ( name.Contains( "sand" ) || name.Contains( "beach" ) ) return "sand";
+		if ( name.Contains( "rock" ) || name.Contains( "cliff" ) || name.Contains( "stone" ) || name.Contains( "pebble" ) || name.Contains( "gravel" ) ) return "gravel";
+		if ( name.Contains( "mud" ) ) return "mud";
+		if ( name.Contains( "snow" ) || name.Contains( "ice" ) ) return "snow";
+		if ( name.Contains( "road" ) || name.Contains( "soil" ) || name.Contains( "dirt" ) ) return "dirt";
+		if ( name.Contains( "grass" ) || name.Contains( "fern" ) || name.Contains( "leaves" ) || name.Contains( "forest" ) || name.Contains( "plains" ) ) return "grass";
+		return "dirt";
 	}
 
 	/// <summary>The sea: one flat sheet at the level's water height, reaching well past the terrain.</summary>

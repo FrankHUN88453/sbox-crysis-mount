@@ -249,7 +249,8 @@ public sealed class TerrainFile
 					Kind = BitConverter.ToUInt16( data, p + 36 ),
 					Position = new System.Numerics.Vector3( BitConverter.ToSingle( data, p + 40 ), BitConverter.ToSingle( data, p + 44 ), BitConverter.ToSingle( data, p + 48 ) ),
 					Scale = BitConverter.ToSingle( data, p + 52 ),
-					Angle = data[p + 57] * 360f / 255f,
+					// The three bytes before it hold the colour of the ground it stands on; the turn comes after them.
+					Angle = data[p + 60] * 360f / 255f,
 				} );
 				p += 64;
 			}

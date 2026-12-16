@@ -1,8 +1,8 @@
 {
-  "Title": "Crysis Remastered",
+  "Title": "Crytek",
   "Type": "mount",
   "Org": "local",
-  "Ident": "crysis",
+  "Ident": "crytek",
   "Tags": null,
   "Schema": 1,
   "HasAssets": false,

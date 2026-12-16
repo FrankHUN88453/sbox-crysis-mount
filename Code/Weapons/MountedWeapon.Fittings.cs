@@ -25,6 +25,8 @@ public sealed partial class MountedWeapon
 	int _choice;
 	TimeSince _sinceFitting;
 	readonly Dictionary<string, GameObject> _shown = new();
+	readonly Dictionary<string, Rotation> _seats = new();
+	RealTimeSince _sinceShown;
 	SpotLight _lamp;
 
 	public bool IsFitting => _fitting;
@@ -71,7 +73,7 @@ public sealed partial class MountedWeapon
 		}
 
 		Fitted = string.Join( ",", fitted );
-		Play( "mount://crysis/sounds/weapons/weapons_accessories/change_firemode_01.vsnd", 0.8f, 1f );
+		Play( $"mount://{GameMount.MountIdent}/sounds/weapons/weapons_accessories/change_firemode_01.vsnd", 0.8f, 1f );
 	}
 
 	/// <summary>Raise the weapon to fit things to it, or lower it again.</summary>
@@ -169,6 +171,7 @@ public sealed partial class MountedWeapon
 
 			if ( !shown.IsValid() )
 			{
+				_sinceShown = 0;
 				shown = new GameObject( true, "Fitted " + name );
 				shown.Flags |= GameObjectFlags.NotSaved | GameObjectFlags.NotNetworked;
 				shown.Tags.Add( "viewmodel" );
@@ -187,8 +190,17 @@ public sealed partial class MountedWeapon
 				var own = always ? renderer.Model.Bones.GetBone( Bone( entry ) ) : null;
 				if ( own is not null )
 				{
-					shown.WorldRotation = bone.Rotation * BindRotation( own ).Inverse;
-					continue;
+					// How it sits on the weapon is learned while the weapon is simply held: there it faces the way
+					// the weapon's body does. From then on it keeps that seat on its own bone, wherever the hand takes it.
+					if ( !_seats.ContainsKey( name ) && Animator.IsValid() && Animator.Resting && !IsReloading && _sinceShown > 0.8f
+						&& own.Parent is not null && renderer.TryGetBoneTransform( own.Parent.Name, out var held ) )
+						_seats[name] = bone.Rotation.Inverse * ( held.Rotation * BindRotation( own.Parent ).Inverse );
+
+					if ( _seats.TryGetValue( name, out var seat ) )
+					{
+						shown.WorldRotation = bone.Rotation * seat;
+						continue;
+					}
 				}
 
 				// The mounting bone says where; which way the part faces follows the body of the weapon it sits on,
@@ -235,8 +247,94 @@ public sealed partial class MountedWeapon
 		return rotation;
 	}
 
+	/// <summary>Which of this mount's crosshairs the weapon shows: dot, cross, wide, fine, ring or box.</summary>
+	[Property] public string CrosshairStyle { get; set; } = "cross";
+
+	/// <summary>How far apart the crosshair stands when the weapon is at rest, in pixels at 1080 lines.</summary>
+	[Property] public float CrosshairGap { get; set; } = 7f;
+
+	/// <summary>
+	/// Each kind of weapon has a crosshair of its own, all drawn by this mount from plain strokes: a dot for
+	/// pistols, a cross for rifles, a wider one for machine guns, a fine long one for marksman rifles, a ring of
+	/// ticks for shotguns and corner brackets for launchers. It opens up with each shot and is put away while
+	/// the weapon is raised to the eye or held up for fitting.
+	/// </summary>
+	public override void DrawCrosshair( Painter painter, Vector2 center )
+	{
+		if ( _fitting || _aim > 0.5f ) return;
+
+		float scale = Screen.Height / 1080f;
+		float fade = 1f - _aim * 2f;
+		float gap = ( CrosshairGap + _kick * 12f ) * scale;
+		float thin = MathF.Max( 1f, 2f * scale );
+		// The strokes are gathered first and drawn at the end.
+		var strokes = new List<Rect>();
+		void Stroke( float x, float y, float width, float height ) =>
+			strokes.Add( new Rect( center.x + x - width * 0.5f, center.y + y - height * 0.5f, width, height ) );
+
+		void Cross( float length, bool top )
+		{
+			Stroke( -gap - length * 0.5f, 0f, length, thin );
+			Stroke( gap + length * 0.5f, 0f, length, thin );
+			Stroke( 0f, gap + length * 0.5f, thin, length );
+			if ( top ) Stroke( 0f, -gap - length * 0.5f, thin, length );
+		}
+
+		switch ( CrosshairStyle )
+		{
+			case "dot":
+				Stroke( 0f, 0f, thin * 1.5f, thin * 1.5f );
+				Cross( 4f * scale, false );
+				break;
+
+			case "wide":
+				Cross( 12f * scale, true );
+				Stroke( 0f, 0f, thin, thin );
+				break;
+
+			case "fine":
+				// Long hairlines that stop short of the middle, with nothing at the point of aim.
+				thin = MathF.Max( 1f, scale );
+				Cross( 22f * scale, true );
+				break;
+
+			case "ring":
+				// Ticks standing round the spread of the shot.
+				for ( int i = 0; i < 8; i++ )
+				{
+					float angle = i * MathF.PI / 4f;
+					float radius = gap + 8f * scale;
+					Stroke( MathF.Cos( angle ) * radius, MathF.Sin( angle ) * radius, thin * 1.5f, thin * 1.5f );
+				}
+				Stroke( 0f, 0f, thin, thin );
+				break;
+
+			case "box":
+			{
+				// Four corners of a frame.
+				float half = gap + 10f * scale, arm = 9f * scale;
+				for ( int sx = -1; sx <= 1; sx += 2 )
+				for ( int sy = -1; sy <= 1; sy += 2 )
+				{
+					Stroke( sx * ( half - arm * 0.5f ), sy * half, arm, thin );
+					Stroke( sx * half, sy * ( half - arm * 0.5f ), thin, arm );
+				}
+				Stroke( 0f, 0f, thin, thin );
+				break;
+			}
+
+			default:
+				Cross( 8f * scale, true );
+				Stroke( 0f, 0f, thin, thin );
+				break;
+		}
+
+		painter.Fill = Color.White.WithAlpha( 0.85f * fade );
+		foreach ( var stroke in strokes ) painter.Rect( stroke, 0f );
+	}
 	void ClearFitted()
 	{
+		_seats.Clear();
 		foreach ( var shown in _shown.Values )
 			if ( shown.IsValid() ) shown.Destroy();
 		_shown.Clear();

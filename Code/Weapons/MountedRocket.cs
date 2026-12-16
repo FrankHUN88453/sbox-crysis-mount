@@ -91,7 +91,8 @@ public sealed class MountedRocket : Component
 			touched.Components.Get<Items.Loose>( FindMode.EverythingInSelfAndAncestors )?.Release();
 			var body = touched.Components.Get<Rigidbody>( FindMode.EverythingInSelfAndAncestors );
 			if ( body.IsValid() && !body.IsProxy )
-				body.ApplyImpulse( ( touched.WorldPosition - position + Vector3.Up * 20f ).Normal * body.Mass * 600f * share );
+				// A blast pushes with a fixed strength: it flings a bucket and only rocks a full drum.
+				body.ApplyImpulse( ( touched.WorldPosition - position + Vector3.Up * 20f ).Normal * MathF.Min( 45000f, body.Mass * 700f ) * share );
 		}
 
 		// An effect the game doesn't have under that name falls back to its plain rocket blast.

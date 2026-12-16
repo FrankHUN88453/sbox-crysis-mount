@@ -45,6 +45,9 @@ public sealed class WeaponAnimator : Component
 
 	public bool Has( params string[] starts ) => Find( starts ) is not null;
 
+	/// <summary>Whether the weapon is simply being held: in its idle, with nothing playing over it.</summary>
+	public bool Resting => !_oneShot && _held is null && _current == _idle && _idle is not null;
+
 	/// <summary>The shortest animation name that starts with one word and has another in it.</summary>
 	public string FindWith( string start, string contains )
 	{

@@ -11,6 +11,9 @@ namespace CrysisMount.Items;
 [Title( "Loose Object" ), Category( "Crysis Mount" ), Icon( "open_with" )]
 public sealed class Loose : Component, Component.ICollisionListener, Component.IDamageable
 {
+	/// <summary>How hard a point of damage shoves, as mass times speed.</summary>
+	public const float PushPerDamage = 14f;
+
 	bool _free;
 
 	protected override void OnStart()
@@ -60,6 +63,7 @@ public sealed class Loose : Component, Component.ICollisionListener, Component.I
 		if ( !body.IsValid() ) return;
 
 		var from = damage.Position == default ? WorldPosition : damage.Position;
-		body.ApplyImpulse( ( WorldPosition - from + Vector3.Up * 4f ).Normal * body.Mass * MathF.Min( damage.Damage * 6f, 500f ) );
+		// The push is the same whatever it lands on, so what is heavy barely stirs and what is light is thrown.
+		body.ApplyImpulse( ( WorldPosition - from + Vector3.Up * 4f ).Normal * MathF.Min( damage.Damage, 150f ) * PushPerDamage );
 	}
 }

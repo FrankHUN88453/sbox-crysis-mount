@@ -23,7 +23,13 @@ public sealed class GameMount : BaseGameMount
 	/// </summary>
 	public const float Scale = 39.37f;
 
-	public override string Ident => "crysis";
+	/// <summary>
+	/// What this game is called in asset paths. The assembly can hold mounts for more than one of the studio's
+	/// games, so each goes by its own name.
+	/// </summary>
+	public const string MountIdent = "crysisremastered";
+
+	public override string Ident => MountIdent;
 	public override string Title => "Crysis Remastered";
 	public override long? SteamAppId => AppId;
 
@@ -145,6 +151,7 @@ public sealed class GameMount : BaseGameMount
 		Suit.SuitPrefab.Add( context );
 		int supplies = Items.SupplyPrefab.AddAll( this, context );
 		int levels = Levels.LevelPrefab.AddAll( this, context );
+		Levels.LevelScene.AddAll( this, context );
 
 		Log.Info( $"Crysis: {models} models, {textures} textures, {sounds} sounds, {weapons} weapons, {supplies} supplies, {levels} levels" );
 		IsMounted = true;
@@ -709,7 +716,25 @@ public sealed class GameMount : BaseGameMount
 
 		// Light beams are planes the game lights up with a shader of its own; drawn plainly they are white slabs.
 		string materialName = node.Get( "Name", "" );
-		if ( materialName.Equals( "laser", StringComparison.OrdinalIgnoreCase ) || materialName.Contains( "laser_beam", StringComparison.OrdinalIgnoreCase ) || materialName.Contains( "lightbeam", StringComparison.OrdinalIgnoreCase ) ) return null;
+		if ( materialName.Contains( "lightbeam", StringComparison.OrdinalIgnoreCase ) ) return null;
+
+		// A laser's beam is a strip the game lights with a shader of its own. Here it glows a plain red instead.
+		if ( materialName.Equals( "laser", StringComparison.OrdinalIgnoreCase ) || materialName.Contains( "laser_beam", StringComparison.OrdinalIgnoreCase ) )
+		{
+			lock ( _createLock )
+			{
+				var beam = Material.Create( AssetPath( "materials/" + key ), "shaders/complex.shader" );
+				beam.SetFeature( "F_TRANSLUCENT", 1 );
+				beam.SetFeature( "F_ADDITIVE_BLEND", 1 );
+				beam.SetFeature( "F_SELF_ILLUM", 1 );
+				beam.Set( "Color", Texture.White );
+				SetSurfaceDefaults( beam, null );
+				beam.Set( "g_vColorTint", new Color( 1f, 0.08f, 0.05f ) );
+				beam.Set( "g_flOpacityScale", 0.55f );
+				beam.Set( "g_flSelfIllumScale", 4f );
+				return beam;
+			}
+		}
 
 		string diffuse = null, bump = null;
 		var textures = node.Child( "Textures" );

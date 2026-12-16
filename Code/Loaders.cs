@@ -359,9 +359,10 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 			else
 			{
 				builder.AddCollisionHull( HullPoints( collisionVertices ) );
-				// Roughly the density of a hollow metal object, clamped so nothing is weightless or immovable.
+				// A guess for when nothing says what it weighs: most things fill only a part of the box around them
+				// and are hollow besides. Clamped so nothing is weightless or immovable.
 				var size = bounds.Size / GameMount.Scale;
-				builder.WithMass( Math.Clamp( size.x * size.y * size.z * 250f, 1f, 2000f ) );
+				builder.WithMass( Math.Clamp( size.x * size.y * size.z * 55f, 0.5f, 400f ) );
 			}
 
 			builder.AddTraceMesh( collisionVertices, collisionIndices );

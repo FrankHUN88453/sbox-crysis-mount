@@ -23,7 +23,7 @@ public static class LevelCommand
 			return;
 		}
 
-		var prefab = GameObject.GetPrefab( $"mount://crysis/levels/{level.ToLowerInvariant()}.prefab" );
+		var prefab = GameObject.GetPrefab( $"mount://{GameMount.MountIdent}/levels/{level.ToLowerInvariant()}.prefab" );
 		if ( !prefab.IsValid() )
 		{
 			var known = GameMount.Current?.LevelNames().Select( x => x.ToLowerInvariant() ).ToList();

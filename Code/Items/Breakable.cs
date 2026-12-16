@@ -20,6 +20,22 @@ public sealed class Breakable : Component, Component.IDamageable
 
 	bool _broken;
 
+	/// <summary>How many loose pieces may lie about before the oldest are cleared away.</summary>
+	const int MostDebris = 400;
+
+	static readonly System.Collections.Generic.Queue<GameObject> Debris = new();
+
+	/// <summary>Debris stays for good, until there is so much of it that the oldest has to make room.</summary>
+	static void Keep( GameObject piece )
+	{
+		Debris.Enqueue( piece );
+		while ( Debris.Count > MostDebris )
+		{
+			var oldest = Debris.Dequeue();
+			if ( oldest.IsValid() ) oldest.Destroy();
+		}
+	}
+
 	void IDamageable.OnDamage( in DamageInfo damage )
 	{
 		if ( IsProxy || _broken ) return;
@@ -30,7 +46,7 @@ public sealed class Breakable : Component, Component.IDamageable
 			// Not broken yet, but a hit still knocks it about.
 			var struck = Components.Get<Loose>()?.Release();
 			var origin = damage.Position == default ? WorldPosition : damage.Position;
-			if ( struck.IsValid() ) struck.ApplyImpulse( ( WorldPosition - origin + Vector3.Up * 4f ).Normal * struck.Mass * MathF.Min( damage.Damage * 6f, 400f ) );
+			if ( struck.IsValid() ) struck.ApplyImpulse( ( WorldPosition - origin + Vector3.Up * 4f ).Normal * MathF.Min( damage.Damage, 150f ) * Loose.PushPerDamage );
 			return;
 		}
 
@@ -44,7 +60,7 @@ public sealed class Breakable : Component, Component.IDamageable
 			var attacker = damage.Attacker;
 			GameObject.Enabled = false;
 			Weapons.MountedRocket.Detonate( Scene, centre, Vector3.Up, 330f, 160f, attacker, null,
-				"explosions.barrel.explode", "mount://crysis/sounds/physics/physics_explosions_missiles/missile_explo_close_01.vsnd" );
+				"explosions.barrel.explode", $"mount://{GameMount.MountIdent}/sounds/physics/physics_explosions_missiles/missile_explo_close_01.vsnd" );
 		}
 
 		GameObject.Destroy();
@@ -78,12 +94,12 @@ public sealed class Breakable : Component, Component.IDamageable
 				continue;
 			}
 
-			// Pieces are thrown away from where the blow landed, and cleared up after a while.
+			// Pieces are thrown away from where the blow landed, and stay where they come to rest.
 			var centre = at.PointToWorld( model.Bounds.Center );
 			var away = ( centre - from ).Normal + Vector3.Up * 0.4f + Vector3.Random * 0.3f;
 			body.Velocity = away.Normal * Random.Shared.Float( 90f, 220f );
 			body.AngularVelocity = Vector3.Random * 6f;
-			go.AddComponent<EffectExpiry>().After = 25f;
+			Keep( go );
 		}
 	}
 }

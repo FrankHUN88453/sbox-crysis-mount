@@ -89,6 +89,23 @@ public sealed class GameMount : BaseGameMount
 			}
 		}
 
+		// Spoken lines are kept apart, one archive a language; whichever the install has is used.
+		try
+		{
+			foreach ( var archive in _fileSystem.FindFile( "/Game/Localized", "*.pak" ) )
+			{
+				var pak = new PakFile( archive, _fileSystem.OpenRead( $"/Game/Localized/{archive}", FileMode.Open ) );
+				_paks.Add( pak );
+				foreach ( var entry in pak.Entries )
+					if ( entry.Name.EndsWith( ".fsb" ) && !_files.ContainsKey( entry.Name ) ) _files[entry.Name] = entry;
+				break;
+			}
+		}
+		catch ( Exception e )
+		{
+			context.AddError( $"Couldn't open the spoken lines: {e.Message}" );
+		}
+
 		if ( _files.Count == 0 ) return Task.CompletedTask;
 
 		// Each level brings a few models of its own, the pieces its buildings were cut from.
@@ -229,6 +246,13 @@ public sealed class GameMount : BaseGameMount
 	public byte[] ReadFile( string name )
 	{
 		return _files.TryGetValue( PakFile.Normalize( name ), out var entry ) ? entry.Read() : null;
+	}
+
+	/// <summary>Every file of a kind with these words somewhere in its path, wherever it lies.</summary>
+	public IEnumerable<string> FilesNamed( string words, string extension )
+	{
+		foreach ( var name in _files.Keys )
+			if ( name.EndsWith( extension, StringComparison.Ordinal ) && name.Contains( words, StringComparison.OrdinalIgnoreCase ) ) yield return name;
 	}
 
 	public IEnumerable<string> FilesIn( string folder, string extension )
@@ -553,6 +577,28 @@ public sealed class GameMount : BaseGameMount
 		} );
 	}
 
+	/// <summary>
+	/// A model file built to be walked into rather than pushed about: it collides with its real shape,
+	/// doorways and all, where the usual model of a small thing is wrapped in one solid shape so it can be moved.
+	/// For things that stand fixed in a level, such as a hut.
+	/// </summary>
+	public Model LoadHollow( string file )
+	{
+		file = PakFile.Normalize( file );
+		return _partModels.GetOrAdd( $"{file}#hollow", key =>
+		{
+			try
+			{
+				return ModelLoader.Build( this, file, AssetPath( $"{file}_hollow.vmdl" ), null, true );
+			}
+			catch ( Exception e )
+			{
+				Log.Warning( $"Crysis: couldn't build {key}: {e.Message}" );
+				return null;
+			}
+		} );
+	}
+
 	/// <summary>One named part of a model file as a model of its own.</summary>
 	public Model LoadPart( string file, string part )
 	{
@@ -846,6 +892,10 @@ public sealed class GameMount : BaseGameMount
 		ShaderUse.AddOrUpdate( shader, key, ( _, seen ) => seen.Length > 400 ? seen : seen + " | " + key );
 		if ( shader.Equals( "Nodraw", StringComparison.OrdinalIgnoreCase ) ) return null;
 
+		// Lenses and sight glass are drawn by shaders of the game's own that bend or mark what is seen through them.
+		// Drawn plainly they are black discs, so they are left clear instead.
+		if ( shader.Equals( "Scopes", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Specialeffects", StringComparison.OrdinalIgnoreCase ) ) return null;
+
 		// Light beams are planes the game lights up with a shader of its own; drawn plainly they are white slabs.
 		string materialName = node.Get( "Name", "" );
 		if ( materialName.Contains( "lightbeam", StringComparison.OrdinalIgnoreCase ) ) return null;
@@ -859,11 +909,16 @@ public sealed class GameMount : BaseGameMount
 				beam.SetFeature( "F_TRANSLUCENT", 1 );
 				beam.SetFeature( "F_ADDITIVE_BLEND", 1 );
 				beam.SetFeature( "F_SELF_ILLUM", 1 );
-				beam.Set( "Color", Texture.White );
+				// The beam's own picture says where it is bright and where it fades to nothing; without one it is an even glow.
+				Texture streak = null;
+				foreach ( var texture in node.Child( "Textures" )?.ChildrenNamed( "Texture" ) ?? Enumerable.Empty<XmlNode>() )
+					if ( texture.Get( "Map", "" ).Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) && ResolveTexture( texture.Get( "File" ) ) is { } found )
+						streak = LoadTexture( found, false );
+				beam.Set( "Color", streak ?? Texture.White );
 				SetSurfaceDefaults( beam, null );
 				beam.Set( "g_vColorTint", new Color( 1f, 0.08f, 0.05f ) );
-				beam.Set( "g_flOpacityScale", 0.55f );
-				beam.Set( "g_flSelfIllumScale", 4f );
+				beam.Set( "g_flOpacityScale", streak is null ? 0.18f : 0.5f );
+				beam.Set( "g_flSelfIllumScale", 2f );
 				return beam;
 			}
 		}
@@ -948,11 +1003,12 @@ public sealed class GameMount : BaseGameMount
 			bool metal = shader.Equals( "Metal", StringComparison.OrdinalIgnoreCase );
 			bool weapon = key.Contains( "/weapons/", StringComparison.OrdinalIgnoreCase );
 
-			float metalness = metal ? 0.85f : weapon ? Math.Clamp( 0.25f + reflects * 0.6f, 0f, 0.8f ) : 0f;
+			// Painted and coated weapon parts only gleam a little; a mirror finish is for what the game calls metal outright.
+			float metalness = metal ? 0.85f : weapon ? Math.Clamp( 0.12f + reflects * 0.3f, 0f, 0.42f ) : 0f;
 			if ( !soft && !leaves && ( metalness > 0f || tight > 0.05f ) )
 			{
 				material.Set( "g_flMetalness", metalness );
-				byte rough = (byte)Math.Clamp( 255f * ( 0.85f - tight * 0.6f - ( metal || weapon ? 0.15f : 0f ) ), 50f, 230f );
+				byte rough = (byte)Math.Clamp( 255f * ( 0.85f - tight * 0.6f - ( metal ? 0.15f : weapon ? 0.05f : 0f ) ), metal ? 50f : 105f, 230f );
 				material.Set( "Roughness", Grey( rough ) );
 			}
 

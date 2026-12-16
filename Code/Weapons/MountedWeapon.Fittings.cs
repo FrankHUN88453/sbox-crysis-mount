@@ -106,6 +106,9 @@ public sealed partial class MountedWeapon
 		ShowFitted();
 	}
 
+	/// <summary>For trying things out without a hand on the mouse: keeps the weapon raised to the eye.</summary>
+	public static bool HoldAim { get; set; }
+
 	bool _aiming;
 	float _aim;
 	float _baseFieldOfView;
@@ -132,7 +135,7 @@ public sealed partial class MountedWeapon
 	/// <summary>Holding the second attack button brings the weapon up to the eye, with the game's own animations.</summary>
 	void UpdateAiming()
 	{
-		bool want = !IsProxy && Owner.IsValid() && Input.Down( "attack2" ) && !_fitting && !IsReloading;
+		bool want = !IsProxy && Owner.IsValid() && ( Input.Down( "attack2" ) || HoldAim ) && !_fitting && !IsReloading;
 		if ( want != _aiming )
 		{
 			_aiming = want;
@@ -150,6 +153,62 @@ public sealed partial class MountedWeapon
 		}
 
 		_aim = _aim.LerpTo( _aiming ? 1f : 0f, Math.Min( 1f, Time.Delta * 10f ) );
+		LookThroughScope();
+	}
+
+	bool _through;
+	static readonly Dictionary<string, Hud.MovieScreen> _scopeScreens = new();
+	static RealTimeSince _scopeTried = 100f;
+
+	/// <summary>The scope fitted, if one is: the game keeps a view through each kind in a file of its own.</summary>
+	string ScopeFile
+	{
+		get
+		{
+			foreach ( var entry in Accessories )
+			{
+				string name = NameOf( entry ).ToLowerInvariant();
+				if ( !IsFitted( NameOf( entry ) ) || !name.Contains( "scope" ) ) continue;
+				return name.Contains( "sniper" ) ? "libs/ui/hud_scopesniper.gfx" : "libs/ui/hud_scopeassault.gfx";
+			}
+
+			return null;
+		}
+	}
+
+	/// <summary>
+	/// With the eye at a scope the weapon is put out of sight and the view through the scope is shown, out of
+	/// the installed game's own file for that scope. Without such a file the weapon simply stays in view.
+	/// </summary>
+	void LookThroughScope()
+	{
+		string file = !IsProxy && _aim > 0.85f ? ScopeFile : null;
+		Hud.MovieScreen screen = null;
+		if ( file is not null && !_scopeScreens.TryGetValue( file, out screen ) && _scopeTried > 5f )
+		{
+			_scopeTried = 0f;
+			screen = Hud.MovieScreen.Open( file );
+			if ( screen is not null )
+			{
+				screen.Still = true;
+				_scopeScreens[file] = screen;
+			}
+		}
+
+		bool through = screen is not null && Scene.Camera.IsValid();
+		if ( through != _through && ViewModel.IsValid() )
+		{
+			_through = through;
+			foreach ( var shown in ViewModel.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) )
+				shown.Enabled = !through;
+		}
+
+		if ( !through ) return;
+
+		// The movie's stage is 1024 by 768; on a wider screen more of it is shown to either side.
+		float scale = Screen.Height / 768f;
+		float wide = Screen.Width / scale;
+		screen.Draw( Scene.Camera.Hud, new Rect( 512f - wide * 0.5f, 0f, wide, 768f ), new Rect( 0f, 0f, Screen.Width, Screen.Height ) );
 	}
 
 	/// <summary>Keeps a model on its bone for everything that is fitted, and removes the rest.</summary>
@@ -186,11 +245,25 @@ public sealed partial class MountedWeapon
 
 			if ( renderer.TryGetBoneTransform( Bone( entry ), out var bone ) )
 			{
+				// The part rides on the weapon's model: the view is moved after this each frame, and a part left
+				// standing in the world would trail a frame behind every turn of the head. Bone and model are read
+				// at the same moment, so where the bone is against the model holds whatever the model does next.
+				if ( shown.Parent != renderer.GameObject ) shown.SetParent( renderer.GameObject, false );
+				if ( SeatOnBone )
+				{
+					var against = renderer.WorldTransform.ToLocal( bone );
+					shown.LocalPosition = against.Position;
+					shown.LocalRotation = against.Rotation;
+					continue;
+				}
+
 				shown.WorldPosition = bone.Position;
 
 				// A magazine is handled during a reload, so it turns with its own bone.
 				var own = always ? renderer.Model.Bones.GetBone( Bone( entry ) ) : null;
-				if ( own is not null && SeatOnBone )
+				// Measured on the rifle: a silencer or a scope set on its bone lies along the barrel to a tenth of a
+				// degree, while one turned with the weapon's body alone lies a quarter turn across it.
+				if ( SeatOnBone )
 				{
 					// The part was modelled about its own mounting point, so it simply sits on its bone and goes where that goes.
 					shown.WorldRotation = bone.Rotation;
@@ -259,6 +332,65 @@ public sealed partial class MountedWeapon
 		return rotation;
 	}
 
+	/// <summary>
+	/// Which frame of the game's crosshair movie goes with each of this mount's kinds of crosshair. The game
+	/// picks its crosshair in its own code, not in a file, so which goes with what is this mount's choice.
+	/// </summary>
+	public static Dictionary<string, int> GameCrosshairFrames { get; } = new()
+	{
+		["cross"] = 0, ["dot"] = 5, ["ring"] = 1, ["wide"] = 6, ["fine"] = 3, ["box"] = 2,
+	};
+
+	/// <summary>For trying the frames out: shows this frame of the game's crosshair movie whatever the weapon. Below zero is off.</summary>
+	public static int ForceGameCrosshair { get; set; } = -1;
+
+	static Hud.MovieScreen _crossScreen;
+	static RealTimeSince _crossTried = 100f;
+	static int _crossShows = -1;
+
+	/// <summary>What the crosshair drawing last did, for finding out why one doesn't show.</summary>
+	public static string CrosshairTrace { get; private set; } = "never asked";
+
+	bool DrawGameCrosshair( Vector2 center, float fade )
+	{
+		CrosshairTrace = $"asked: use {Suit.ExoSuit.UseGameScreen} owner {Owner.IsValid()} movie {_crossScreen is not null} centre {center} fade {fade}";
+		if ( !Suit.ExoSuit.UseGameScreen || !Owner.IsValid() || !Suit.ExoSuit.Of( Owner.GameObject ).IsValid() ) return false;
+
+		// Asked for again now and then while there is none: one that was open can be lost when the code is reloaded.
+		if ( _crossScreen is null && _crossTried > 5f )
+		{
+			_crossTried = 0f;
+			_crossScreen = Hud.MovieScreen.Open( "libs/ui/hud_crosshair.gfx" );
+			if ( _crossScreen is not null )
+			{
+				// Only the crosshair itself is wanted out of this movie; its other parts answer to things the game does.
+				foreach ( var name in new[] { "DamageDirection", "Line", "RootFriendlyCross", "RootInteractiveIcons" } )
+					foreach ( var part in _crossScreen.Root.Items.Values )
+						if ( string.Equals( part.Name, name, StringComparison.OrdinalIgnoreCase ) ) part.Hidden = true;
+			}
+		}
+
+		var camera = Scene.Camera;
+		var screen = _crossScreen;
+		if ( screen is null || !camera.IsValid() ) return false;
+
+		int frame = ForceGameCrosshair >= 0 ? ForceGameCrosshair : GameCrosshairFrames.GetValueOrDefault( CrosshairStyle, 0 );
+		if ( frame != _crossShows )
+		{
+			_crossShows = frame;
+			screen.Root.Find( "Root" )?.Clip?.Hold( frame );
+			screen.Touch();
+		}
+
+		// The movie's stage is 1024 by 768 with the crosshair at its middle.
+		float scale = Screen.Height / 768f;
+		const float Half = 64f;
+		var stage = new Rect( 512f - Half, 384f - Half, Half * 2f, Half * 2f );
+		float size = MathF.Round( Half * 2f * scale );
+		screen.Draw( camera.Hud, stage, new Rect( MathF.Round( center.x - size * 0.5f ), MathF.Round( center.y - size * 0.5f ), size, size ), Math.Clamp( fade, 0f, 1f ) );
+		return true;
+	}
+
 	/// <summary>Which of this mount's crosshairs the weapon shows: dot, cross, wide, fine, ring or box.</summary>
 	[Property] public string CrosshairStyle { get; set; } = "cross";
 
@@ -274,6 +406,9 @@ public sealed partial class MountedWeapon
 	public override void DrawCrosshair( Painter painter, Vector2 center )
 	{
 		if ( _fitting || _aim > 0.5f ) return;
+
+		// With the suit on, the crosshair is the one the installed game keeps in its own files for this kind of weapon.
+		if ( DrawGameCrosshair( center, 1f - _aim * 2f ) ) return;
 
 		float scale = Screen.Height / 1080f;
 		float fade = 1f - _aim * 2f;

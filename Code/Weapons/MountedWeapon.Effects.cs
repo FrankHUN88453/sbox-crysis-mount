@@ -31,6 +31,12 @@ public sealed partial class MountedWeapon
 
 	public override void PrimaryAttack()
 	{
+		if ( Melee )
+		{
+			Punch();
+			return;
+		}
+
 		if ( ProjectileSpeed <= 0f )
 		{
 			base.PrimaryAttack();

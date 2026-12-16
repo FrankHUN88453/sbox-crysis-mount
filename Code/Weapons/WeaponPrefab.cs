@@ -93,6 +93,19 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 			weapon.ReloadTime = _definition.ReloadTime;
 			weapon.DeployTime = 0.4f;
 
+			if ( _definition.Melee )
+			{
+				// Bare hands need nothing loaded; the blow is what the game's files say it is.
+				weapon.UsesAmmo = false;
+				weapon.UsesClips = false;
+				weapon.Melee = true;
+				weapon.MeleeDamage = _definition.MeleeDamage;
+				weapon.MeleeRange = _definition.MeleeRange * GameMount.Scale;
+				weapon.MeleeDelay = _definition.MeleeDelay;
+				weapon.MeleeImpulse = _definition.MeleeImpulse;
+				weapon.PrimaryDelay = _definition.MeleeDuration;
+			}
+
 			// The game's spread is in degrees of cone, damage in its own hit points - close enough to use as is.
 			weapon.Ballistics = new BaseCombatWeapon.BallisticConfig
 			{
@@ -126,7 +139,7 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 			weapon.BlastEffect = _definition.BlastEffect;
 			weapon.BlastSound = _definition.BlastSound;
 			// Which of the mount's crosshairs suits it, going by what kind of weapon its numbers describe.
-			weapon.CrosshairStyle = _definition.ProjectileSpeed > 0f ? "box"
+			weapon.CrosshairStyle = _definition.Melee ? "dot" : _definition.ProjectileSpeed > 0f ? "box"
 				: _definition.Pellets > 1 ? "ring"
 				: _definition.HoldType == WeaponHolds.Pistol ? "dot"
 				: _definition.RoundsPerMinute < 150f ? "fine"
@@ -204,7 +217,8 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 					animator.Muzzle = muzzle;
 
 					// The weapon's skeleton includes the arms that hold it; the arm model rides on those bones.
-					if ( Host.FileExists( ArmsFile ) )
+					// Bare hands are their own arms: a second pair laid over them would only double them.
+				if ( Host.FileExists( ArmsFile ) && !_definition.ViewModel.Contains( "arms", StringComparison.OrdinalIgnoreCase ) )
 					{
 						var armsModel = Model.Load( Host.AssetPath( GameMount.ModelPath( ArmsFile ) ) );
 						if ( armsModel.IsValid() && !armsModel.IsError && armsModel.BoneCount > 0 )

@@ -96,6 +96,8 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 	{
 		RestoreSpeeds();
 		SetVeilLook( false );
+		StopSounds();
+		HideModePanels( false );
 	}
 
 	/// <summary>
@@ -157,12 +159,13 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 			SetMode( (SuitMode)(((int)Mode + 1) % 4) );
 
 		Simulate();
-		DrawDisplay();
+		if ( !DrawGameScreen() ) DrawDisplay();
 	}
 
 	void Simulate()
 	{
 		float speed = _player.IsValid() ? _player.Velocity.WithZ( 0f ).Length : 0f;
+		UpdateSounds( speed );
 
 		if ( _player.IsValid() )
 		{

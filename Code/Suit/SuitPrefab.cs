@@ -9,8 +9,11 @@ namespace CrysisMount.Suit;
 /// and while it is in someone's inventory they wear it; dropping it takes it off again.
 /// </summary>
 [Title( "Exo Suit Item" ), Category( "Crysis Mount" ), Icon( "shield" )]
-public sealed class ExoSuitItem : BaseInventoryItem
+public sealed class ExoSuitItem : BaseCombatWeapon
 {
+	// It is listed and handed out with the weapons, which is why it is one in name; there is nothing to fire.
+	public override bool CanPrimaryAttack() => false;
+
 	protected override void OnAdded( BaseInventoryComponent inventory )
 	{
 		base.OnAdded( inventory );
@@ -113,6 +116,8 @@ public sealed class SuitPrefab : ResourceLoader<GameMount>
 			var item = root.AddComponent<ExoSuitItem>();
 			item.DisplayName = "Exo Suit";
 			item.PreferredSlot = 5;
+			item.UsesAmmo = false;
+			item.UsesClips = false;
 		}
 
 		return builder.Create();

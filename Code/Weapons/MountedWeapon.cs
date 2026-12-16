@@ -114,6 +114,7 @@ public sealed partial class MountedWeapon : BaseCombatWeapon
 			if ( child.Name == "Pickup model" && child.Enabled == carried ) child.Enabled = !carried;
 
 		UpdateFitting();
+		UpdateMelee();
 		UpdateEffects();
 
 		while ( _queued.Count > 0 && _sinceReload >= _queued[0].Time )

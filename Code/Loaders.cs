@@ -32,15 +32,18 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 	string _name;
 	Func<string, bool> _keep;
 
+	// Set for something that stands fixed: it collides with its real shape whatever its size.
+	bool _hollow;
+
 	GameMount H => _host ?? Host;
 	string N => _name ?? Path;
 
 	/// <summary>
 	/// Build a model from only the parts of a file that <paramref name="keep"/> picks, such as one piece of something broken.
 	/// </summary>
-	public static Model Build( GameMount host, string file, string name, Func<string, bool> keep )
+	public static Model Build( GameMount host, string file, string name, Func<string, bool> keep, bool hollow = false )
 	{
-		var loader = new ModelLoader( file ) { _host = host, _name = name, _keep = keep };
+		var loader = new ModelLoader( file ) { _host = host, _name = name, _keep = keep, _hollow = hollow };
 		return loader.Load() as Model;
 	}
 
@@ -363,7 +366,7 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 			}
 
 			float length = MathF.Max( bounds.Size.x, MathF.Max( bounds.Size.y, bounds.Size.z ) ) / GameMount.Scale;
-			if ( length > SceneryLength )
+			if ( length > SceneryLength || _hollow )
 			{
 				var surfaces = kinds.Select( x => Surface.FindByName( x ) ?? Surface.FindByName( "default" ) ).ToList();
 				if ( surfaces.Count > 0 && surfaces.All( x => x is not null ) )

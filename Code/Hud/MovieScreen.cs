@@ -1,0 +1,93 @@
+using System;
+using Sandbox;
+using Sandbox.Rendering;
+using CrysisMount.Formats;
+using static CrysisMount.Formats.GfxFile;
+
+namespace CrysisMount.Hud;
+
+/// <summary>
+/// Shows a part of one of the installed game's vector movies on the screen. The movie is read out of the
+/// game's own files when it is first wanted and painted as it stands; nothing of it is kept anywhere else.
+/// </summary>
+public sealed class MovieScreen
+{
+	public GfxFile Movie { get; private set; }
+	public MovieClip Root { get; private set; }
+
+	/// <summary>Hold the movie as it stands instead of playing it on: for a picture that is costly to paint and has no need to move.</summary>
+	public bool Still { get; set; }
+
+	MovieRaster _raster;
+	Texture _texture;
+	bool _stale = true;
+	float _owed;
+	RealTimeSince _sincePaint = 10f;
+
+	/// <summary>Open a movie by its path in the game's files. Null when the game has no such file or it can't be read.</summary>
+	public static MovieScreen Open( string file )
+	{
+		var mount = GameMount.Current;
+		if ( mount is null ) return null;
+
+		try
+		{
+			var data = mount.ReadFile( file );
+			var movie = data is null ? null : GfxFile.Read( data );
+			if ( movie is null || movie.Root.Frames.Count == 0 ) return null;
+			return new MovieScreen { Movie = movie, Root = new MovieClip( movie, movie.Root ) };
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't read the screen {file}: {e.Message}" );
+			return null;
+		}
+	}
+
+	/// <summary>Say that something was changed by hand, so the picture is painted again.</summary>
+	public void Touch() => _stale = true;
+
+	/// <summary>
+	/// Draw the part of the movie's stage inside <paramref name="stage"/> (in the movie's pixels) into
+	/// <paramref name="screen"/>. The movie plays on at its own pace.
+	/// </summary>
+	public void Draw( HudPainter hud, Rect stage, Rect screen, float opacity = 1f )
+	{
+		int width = Math.Clamp( (int)MathF.Ceiling( screen.Width ), 1, 2048 ), height = Math.Clamp( (int)MathF.Ceiling( screen.Height ), 1, 2048 );
+		if ( _raster is null || _raster.Width != width || _raster.Height != height )
+		{
+			_raster = new MovieRaster( width, height ).For( Movie );
+			_texture = Texture.Create( width, height, ImageFormat.RGBA8888 ).WithName( "crytek_movie" ).WithDynamicUsage().WithData( _raster.Pixels ).Finish();
+			_stale = true;
+		}
+
+		_owed += Time.Delta * MathF.Max( Movie.FrameRate, 1f );
+		int steps = Math.Min( (int)_owed, 4 );
+		_owed -= (int)_owed;
+		for ( int i = 0; i < steps && !Still; i++ )
+			if ( Root.Step() ) _stale = true;
+
+		// Painting is the costly part, so a picture that keeps changing is still only painted so often.
+		if ( _stale && _sincePaint > 0.04f )
+		{
+			// The movie measures in twentieths of its pixels.
+			float sx = width / ( stage.Width * 20f ), sy = height / ( stage.Height * 20f );
+			_raster.Paint( Root, new Affine { A = sx, D = sy, Tx = -stage.Left * 20f * sx, Ty = -stage.Top * 20f * sy } );
+			_texture.Update( _raster.Pixels, 0, 0, width, height );
+			_stale = false;
+			_sincePaint = 0f;
+		}
+
+		hud.DrawTexture( _texture, screen, Color.White.WithAlpha( opacity ) );
+
+		foreach ( var text in _raster.Texts )
+		{
+			// The movie's text boxes keep a margin of two of its pixels inside their edge, and their words start at the top.
+			float margin = 2f * screen.Height / MathF.Max( 1f, stage.Height );
+			var box = new Rect( screen.Left + text.X + margin, screen.Top + text.Y + margin, MathF.Max( 1f, text.Width - margin * 2f ), MathF.Max( 1f, text.Height - margin * 2f ) );
+			var flags = ( text.Align == 1 ? TextFlag.Right : text.Align == 2 ? TextFlag.CenterHorizontally : TextFlag.Left ) | TextFlag.Top;
+			var color = new Color( text.Color.R, text.Color.G, text.Color.B, text.Color.A * opacity );
+			hud.DrawText( text.Text, MathF.Max( 6f, text.Size * 0.92f ), color, box, flags );
+		}
+	}
+}

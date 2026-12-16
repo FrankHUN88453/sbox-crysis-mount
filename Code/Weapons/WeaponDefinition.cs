@@ -14,6 +14,10 @@ public sealed class WeaponDefinition
 	public string Name;
 	public string WorldModel;
 	public string ViewModel;
+
+	/// <summary>Whether it only strikes, and what the game's files say of the blow: how hard, how far, how long.</summary>
+	public bool Melee;
+	public float MeleeDamage, MeleeRange, MeleeDelay, MeleeDuration, MeleeImpulse;
 	public int ClipSize = 30;
 	public float RoundsPerMinute = 600f;
 	public float Damage = 30f;
@@ -84,6 +88,33 @@ public sealed class WeaponDefinition
 			if ( mode.Get( "enabled", "1" ) == "0" ) continue;
 			if ( type.Equals( "Melee", StringComparison.OrdinalIgnoreCase ) ) continue;
 			first ??= mode;
+		}
+
+		// Something that only strikes, such as bare hands, has no shot to describe: its blow is all there is to it.
+		if ( first is null )
+		{
+			var blow = modes.ChildrenNamed( "firemode" ).FirstOrDefault( x => x.Get( "type", "" ).Equals( "Melee", StringComparison.OrdinalIgnoreCase ) )?.Child( "melee" );
+			if ( blow is not null && defaults is null && view is not null )
+			{
+				// The game's files misspell one of these entries, so they are read by what they are called, not by their tag.
+				float Said( string what, float fallback )
+				{
+					foreach ( var entry in blow.Children )
+						if ( entry.Get( "name" ) == what ) return entry.GetFloat( "value", fallback );
+					return fallback;
+				}
+
+				definition.Melee = true;
+				definition.MeleeDamage = Said( "damage_AI", Said( "damage", 30f ) );
+				definition.MeleeRange = Math.Clamp( Said( "range", 2f ), 0.5f, 4f );
+				definition.MeleeDelay = Math.Clamp( Said( "delay", 0.13f ), 0f, 1f );
+				definition.MeleeDuration = Math.Clamp( Said( "duration", 0.35f ), 0.15f, 2f );
+				definition.MeleeImpulse = Said( "impulse", 100f );
+				definition.ClipSize = 1;
+				definition.RoundsPerMinute = 60f / definition.MeleeDuration;
+				definition.Automatic = true;
+				return definition;
+			}
 		}
 
 		if ( defaults is null && first is null ) return null;

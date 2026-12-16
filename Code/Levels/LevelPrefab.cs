@@ -320,7 +320,12 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 					if ( AddParts( go, file ) ) continue;
 					var shown = go.AddComponent<ModelRenderer>();
 					shown.Model = model;
-					go.AddComponent<ModelCollider>().Model = model;
+					// Something big enough to walk into, yet small enough that its usual model is one solid shape,
+					// gets a shape with its doorways open: it stands fixed here and never needs pushing.
+					var walls = model;
+					float longest = MathF.Max( model.Bounds.Size.x, MathF.Max( model.Bounds.Size.y, model.Bounds.Size.z ) ) / GameMount.Scale;
+					if ( longest > 1.8f && longest <= 6f ) walls = Host.LoadHollow( file ) ?? model;
+					go.AddComponent<ModelCollider>().Model = walls;
 
 					// A level can dress a thing in another material than its own: the same rock grey on one beach,
 					// coral on another. Done where the thing has a single material to swap.

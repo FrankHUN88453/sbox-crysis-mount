@@ -121,7 +121,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 			if ( terrain is not null )
 			{
 				var groundObject = new GameObject( root, true, "Ground" );
-				foreach ( var model in BuildGround( terrain, origin, out sectors ) )
+				foreach ( var model in BuildGround( terrain, levelData, origin, out sectors ) )
 				{
 					var piece = new GameObject( groundObject, true, "Ground" );
 					piece.AddComponent<ModelRenderer>().Model = model;
@@ -417,8 +417,22 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 	/// terrain. The ground is built to match: one model for each picture's square, wearing that picture, with the
 	/// same triangles to walk on. Squares wholly under the sea are left out.
 	/// </summary>
-	List<Model> BuildGround( TerrainFile terrain, System.Numerics.Vector3 origin, out int sectors )
+	List<Model> BuildGround( TerrainFile terrain, XmlNode levelData, System.Numerics.Vector3 origin, out int sectors )
 	{
+		// The level lists its kinds of ground in the order the terrain numbers them, each with the material
+		// whose picture gives that ground its grain up close.
+		var grains = new Dictionary<int, (string Material, float Scale)>();
+		var types = levelData?.Child( "SurfaceTypes" );
+		if ( types is not null )
+		{
+			foreach ( var type in types.ChildrenNamed( "SurfaceType" ) )
+				grains[type.GetInt( "SurfaceTypeID", grains.Count )] = (type.Get( "DetailMaterial" ) ?? "", MathF.Max( type.GetFloat( "DetailScaleX", 1f ), 0.1f ));
+		}
+
+		// The colour pictures hold light as it is measured, not as a screen shows it; this table converts.
+		var screen = new byte[256];
+		for ( int i = 0; i < 256; i++ ) screen[i] = (byte)MathF.Round( 255f * MathF.Pow( i / 255f, 1f / 2.2f ) );
+
 		sectors = 0;
 		var models = new List<Model>();
 
@@ -464,7 +478,6 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 		// Earth and plants are redder than they are blue; pictures that say otherwise have their channels the other way round.
 		bool? swap = null;
-		float gain = 1f;
 
 		try
 		{
@@ -493,20 +506,15 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 								if ( green > 500 ) swap = blue > red;
 
-								// The pictures are kept dark, to be brightened by the grain laid over them in the game.
-								long light = 0, samples = 0;
-								for ( int i = 8; i + 2 < data.Length; i += 3 * 97 ) { light += data[i] + data[i + 1] + data[i + 2]; samples += 3; }
-								float mean = samples == 0 ? 90f : light / (float)samples;
-								gain = Math.Clamp( 52f / MathF.Max( mean, 1f ), 1f, 2.6f );
 							}
 
 							bool flip = swap ?? false;
 							var pixels = new byte[n * n * 4];
 							for ( int i = 0, o = 8; i < pixels.Length; i += 4, o += 3 )
 							{
-								pixels[i] = (byte)MathF.Min( 255f, data[flip ? o + 2 : o] * gain );
-								pixels[i + 1] = (byte)MathF.Min( 255f, data[o + 1] * gain );
-								pixels[i + 2] = (byte)MathF.Min( 255f, data[flip ? o : o + 2] * gain );
+								pixels[i] = screen[data[flip ? o + 2 : o]];
+								pixels[i + 1] = screen[data[o + 1]];
+								pixels[i + 2] = screen[data[flip ? o : o + 2]];
 								pixels[i + 3] = 255;
 							}
 
@@ -526,9 +534,10 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 					}
 				}
 
-				var vertices = new List<Vertex>();
-				var indices = new List<int>();
+				// One mesh for each kind of ground in the square, so each can wear its own grain.
+				var layers = new Dictionary<int, (List<Vertex> Vertices, List<int> Indices)>();
 				var solid = new List<Vector3>();
+				var solidIndices = new List<int>();
 				var bounds = new BBox();
 				bool any = false;
 				float squareX = key.Column * square, squareY = key.Row * square;
@@ -537,7 +546,9 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				{
 					int n = sector.Samples;
 					float step = terrain.SectorSize / ( n - 1 );
-					int first = vertices.Count;
+					if ( !layers.TryGetValue( sector.Surface, out var layer ) )
+						layers[sector.Surface] = layer = (new List<Vertex>(), new List<int>());
+					int first = layer.Vertices.Count, firstSolid = solid.Count;
 
 					for ( int ix = 0; ix < n; ix++ )
 					{
@@ -557,7 +568,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 							// Inside a picture the directions are swapped too: across is y, down is x.
 							var uv = new Vector2( Math.Clamp( ( y - squareY ) / square, 0f, 1f ), Math.Clamp( ( x - squareX ) / square, 0f, 1f ) );
-							vertices.Add( new Vertex( position, facing, new Vector4( along, 1f ), uv ) );
+							layer.Vertices.Add( new Vertex( position, facing, new Vector4( along, 1f ), uv ) );
 							solid.Add( position );
 
 							if ( !any ) { bounds = new BBox( position, position ); any = true; }
@@ -570,8 +581,11 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 						for ( int iy = 0; iy < n - 1; iy++ )
 						{
 							int a = ix * n + iy, b = ( ix + 1 ) * n + iy, c = ix * n + iy + 1, d = ( ix + 1 ) * n + iy + 1;
-							indices.Add( first + a ); indices.Add( first + b ); indices.Add( first + c );
-							indices.Add( first + b ); indices.Add( first + d ); indices.Add( first + c );
+							foreach ( int corner in new[] { a, b, c, b, d, c } )
+							{
+								layer.Indices.Add( first + corner );
+								solidIndices.Add( firstSolid + corner );
+							}
 						}
 					}
 
@@ -581,16 +595,37 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				if ( !any ) continue;
 
 				string name = $"levels/{_level.ToLowerInvariant()}_ground_{key.Row}_{key.Column}";
-				var material = Host.CreateColorMaterial( name, cover );
+				var materials = new Dictionary<int, Material>();
+				foreach ( var surface in layers.Keys )
+				{
+					Texture grain = null;
+					float repeats = 0f;
+					if ( grains.TryGetValue( surface, out var kind ) && kind.Material.Length > 0 )
+					{
+						grain = Host.LoadGrain( kind.Material );
+
+						// The grain repeats every couple of metres; the colour picture spans the whole square once.
+						repeats = square / ( 2.5f / kind.Scale );
+					}
+
+					materials[surface] = Host.CreateColorMaterial( $"{name}_{surface}", cover, grain, repeats );
+				}
+
 				lock ( Host.CreateLock )
 				{
 					var builder = Model.Builder.WithName( Host.AssetPath( name + ".vmdl" ) );
-					var mesh = new Mesh( material );
-					mesh.CreateVertexBuffer<Vertex>( vertices.Count, vertices );
-					mesh.CreateIndexBuffer( indices.Count, indices );
-					mesh.Bounds = bounds;
-					builder.AddMesh( mesh );
-					builder.AddCollisionMesh( solid, indices );
+					foreach ( var (surface, layer) in layers )
+					{
+						if ( layer.Indices.Count == 0 ) continue;
+
+						var mesh = new Mesh( materials[surface] );
+						mesh.CreateVertexBuffer<Vertex>( layer.Vertices.Count, layer.Vertices );
+						mesh.CreateIndexBuffer( layer.Indices.Count, layer.Indices );
+						mesh.Bounds = bounds;
+						builder.AddMesh( mesh );
+					}
+
+					builder.AddCollisionMesh( solid, solidIndices );
 					models.Add( builder.Create() );
 				}
 			}

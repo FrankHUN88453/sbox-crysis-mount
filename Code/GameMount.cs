@@ -554,15 +554,83 @@ public sealed class GameMount : BaseGameMount
 	}
 
 	/// <summary>A plainly lit material showing one image, for ground whose colour comes as a single picture.</summary>
-	public Material CreateColorMaterial( string name, Texture color )
+	public Material CreateColorMaterial( string name, Texture color, Texture grain = null, float grainRepeats = 0f )
 	{
 		lock ( _createLock )
 		{
 			var material = Material.Create( AssetPath( "materials/" + name ), "shaders/complex.shader" );
+
+			// A second picture, repeated many times over, lightens and darkens the first: fine grain over broad colour.
+			if ( grain is not null && grainRepeats > 0f ) material.SetFeature( "F_DETAIL_TEXTURE", 1 );
+
 			material.Set( "Color", color ?? Texture.White );
 			SetSurfaceDefaults( material, null );
+
+			if ( grain is not null && grainRepeats > 0f )
+			{
+				material.Set( "Detail", grain );
+				material.Set( "g_tDetail", grain );
+				material.Set( "g_flDetailBlendFactor", 1f );
+				material.Set( "g_vDetailTexCoordScale", new Vector2( grainRepeats, grainRepeats ) );
+			}
+
 			return material;
 		}
+	}
+
+	readonly ConcurrentDictionary<string, Texture> _grains = new();
+
+	/// <summary>
+	/// The picture of one of the game's ground materials, reduced to its light and dark: grey where it is of
+	/// average brightness, lighter and darker where it is not. Laid over a colour it adds grain without changing the colour.
+	/// </summary>
+	public Texture LoadGrain( string material )
+	{
+		return _grains.GetOrAdd( PakFile.Normalize( material ), key =>
+		{
+			try
+			{
+				string mtl = FindMaterialFile( "terrain.cgf", key );
+				var root = mtl is null ? null : MaterialFile( mtl );
+				if ( root is null ) return null;
+
+				var node = root.Child( "SubMaterials" )?.Children.FirstOrDefault() ?? root;
+				string file = null;
+				foreach ( var texture in node.Child( "Textures" )?.ChildrenNamed( "Texture" ) ?? Enumerable.Empty<XmlNode>() )
+					if ( texture.Get( "Map", "" ).Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) file = ResolveTexture( texture.Get( "File" ) );
+				if ( file is null ) return null;
+
+				var rgba = DecodePixels( file, false, out int width, out int height );
+				if ( rgba is null || width == 0 || height == 0 ) return null;
+
+				double sum = 0;
+				for ( int i = 0; i < rgba.Length; i += 4 ) sum += rgba[i] * 0.3 + rgba[i + 1] * 0.59 + rgba[i + 2] * 0.11;
+				float mean = (float)( sum / ( rgba.Length / 4 ) );
+
+				var pixels = new byte[rgba.Length];
+				for ( int i = 0; i < rgba.Length; i += 4 )
+				{
+					float light = rgba[i] * 0.3f + rgba[i + 1] * 0.59f + rgba[i + 2] * 0.11f;
+					byte grey = (byte)Math.Clamp( 128f + ( light - mean ) * 1.1f, 0f, 255f );
+					pixels[i] = pixels[i + 1] = pixels[i + 2] = grey;
+					pixels[i + 3] = 255;
+				}
+
+				lock ( _createLock )
+				{
+					return Texture.Create( width, height, ImageFormat.RGBA8888 )
+						.WithName( AssetPath( "grain/" + key ) )
+						.WithData( pixels )
+						.WithMips()
+						.Finish();
+				}
+			}
+			catch ( Exception e )
+			{
+				Log.Warning( $"Crysis: couldn't make ground grain from {key}: {e.Message}" );
+				return null;
+			}
+		} );
 	}
 
 	string FindMaterialFile( string modelFile, string materialName )
@@ -661,6 +729,9 @@ public sealed class GameMount : BaseGameMount
 		float opacity = node.GetFloat( "Opacity", 1f );
 		float alphaTest = node.GetFloat( "AlphaTest", 0f );
 
+		// Markings are given an opacity a hair under one: not to dim them, but to have the see-through part of
+		// their picture blended away. Anything that close to solid keeps its full strength where it is drawn.
+
 		// Markings laid over a surface are blended in by the see-through part of their picture.
 		bool overlay = node.Get( "StringGenMask", "" ).Contains( "%DECAL", StringComparison.OrdinalIgnoreCase );
 
@@ -673,7 +744,7 @@ public sealed class GameMount : BaseGameMount
 		{
 			var material = Material.Create( AssetPath( "materials/" + key ), "shaders/complex.shader" );
 			if ( alphaTest > 0f ) material.SetFeature( "F_ALPHA_TEST", 1 );
-			else if ( opacity < 0.99f || overlay ) material.SetFeature( "F_TRANSLUCENT", 1 );
+			else if ( opacity < 0.995f || overlay ) material.SetFeature( "F_TRANSLUCENT", 1 );
 
 			material.Set( "Color", color ?? Texture.White );
 			SetSurfaceDefaults( material, normal );
@@ -681,7 +752,7 @@ public sealed class GameMount : BaseGameMount
 			// Without a texture the material's own colour is all there is to see.
 			if ( color is null ) material.Set( "g_vColorTint", tint );
 			if ( alphaTest > 0f ) material.Set( "g_flAlphaTestReference", alphaTest );
-			if ( opacity < 0.99f ) material.Set( "g_flOpacityScale", opacity );
+			if ( opacity < 0.995f ) material.Set( "g_flOpacityScale", MathF.Max( opacity, 0.9f ) );
 			return material;
 		}
 	}

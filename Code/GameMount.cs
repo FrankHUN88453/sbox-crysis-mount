@@ -577,10 +577,77 @@ public sealed class GameMount : BaseGameMount
 			{
 				material.Set( "Detail", grain );
 				material.Set( "g_tDetail", grain );
+				material.Set( "TextureDetail", grain );
+
+				// Where the grain shows is governed by a mask that starts out empty: it is wanted everywhere.
+				material.Set( "DetailMask", Texture.White );
+				material.Set( "g_tDetailMask", Texture.White );
+				material.Set( "TextureDetailMask", Texture.White );
+				material.Set( "g_flDetailBlendToFull", 0f );
 				material.Set( "g_flDetailBlendFactor", 1f );
 				material.Set( "g_vDetailTexCoordScale", new Vector2( grainRepeats, grainRepeats ) );
 			}
 
+			return material;
+		}
+	}
+
+	/// <summary>
+	/// The picture and the relief of one of the game's ground materials. False when it has no picture.
+	/// </summary>
+	public bool LoadSurfaceTextures( string material, out Texture color, out Texture relief )
+	{
+		color = relief = null;
+		try
+		{
+			string mtl = FindMaterialFile( "terrain.cgf", PakFile.Normalize( material ) );
+			var root = mtl is null ? null : MaterialFile( mtl );
+			if ( root is null ) return false;
+
+			var node = root.Child( "SubMaterials" )?.Children.FirstOrDefault() ?? root;
+			foreach ( var texture in node.Child( "Textures" )?.ChildrenNamed( "Texture" ) ?? Enumerable.Empty<XmlNode>() )
+			{
+				string map = texture.Get( "Map", "" );
+				string file = ResolveTexture( texture.Get( "File" ) );
+				if ( file is null ) continue;
+				if ( map.Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) color = LoadTexture( file, false );
+				else if ( map.Equals( "Bumpmap", StringComparison.OrdinalIgnoreCase ) || map.Equals( "Normal", StringComparison.OrdinalIgnoreCase ) ) relief = LoadTexture( file, true );
+			}
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't read ground material {material}: {e.Message}" );
+		}
+
+		return color is not null;
+	}
+
+	/// <summary>
+	/// Ground as the game layers it: a kind of ground's own picture and relief repeated close up, tinted by the one
+	/// broad picture that colours the whole square. The broad picture rides on the mesh's second set of coordinates.
+	/// </summary>
+	public Material CreateGroundMaterial( string name, Texture surface, Texture relief, Texture cover )
+	{
+		lock ( _createLock )
+		{
+			var material = Material.Create( AssetPath( "materials/" + name ), "shaders/complex.shader" );
+			material.SetFeature( "F_DETAIL_TEXTURE", 1 );
+			material.SetFeature( "F_SECONDARY_UV", 1 );
+
+			material.Set( "Color", surface ?? Texture.White );
+			SetSurfaceDefaults( material, relief );
+
+			material.Set( "Detail", cover );
+			material.Set( "g_tDetail", cover );
+			material.Set( "TextureDetail", cover );
+			material.Set( "DetailMask", Texture.White );
+			material.Set( "g_tDetailMask", Texture.White );
+			material.Set( "TextureDetailMask", Texture.White );
+			material.Set( "g_bUseSecondaryUvForDetailTexture", true );
+			material.Set( "g_bUseSecondaryUvForDetailMask", true );
+			material.Set( "g_flDetailBlendFactor", 1f );
+			material.Set( "g_flDetailBlendToFull", 0f );
+			material.Set( "g_vDetailTexCoordScale", new Vector2( 1f, 1f ) );
 			return material;
 		}
 	}
@@ -618,7 +685,7 @@ public sealed class GameMount : BaseGameMount
 				for ( int i = 0; i < rgba.Length; i += 4 )
 				{
 					float light = rgba[i] * 0.3f + rgba[i + 1] * 0.59f + rgba[i + 2] * 0.11f;
-					byte grey = (byte)Math.Clamp( 128f + ( light - mean ) * 1.1f, 0f, 255f );
+					byte grey = (byte)Math.Clamp( 128f + ( light - mean ) * 2.2f, 0f, 255f );
 					pixels[i] = pixels[i + 1] = pixels[i + 2] = grey;
 					pixels[i + 3] = 255;
 				}
@@ -774,12 +841,43 @@ public sealed class GameMount : BaseGameMount
 			material.Set( "Color", color ?? Texture.White );
 			SetSurfaceDefaults( material, normal );
 
+			// How much like metal a surface is comes from what the game's material says of it: its shader,
+			// how strongly it reflects and how tight its highlight is.
+			var gleam = ParseColor( node.Get( "Specular" ) );
+			float reflects = node.Get( "Specular" ) is null ? 0f : Math.Clamp( ( gleam.r + gleam.g + gleam.b ) / 3f, 0f, 1f );
+			float tight = Math.Clamp( node.GetFloat( "Shininess", 0f ) / 255f, 0f, 1f );
+			bool metal = shader.Equals( "Metal", StringComparison.OrdinalIgnoreCase );
+			bool weapon = key.Contains( "/weapons/", StringComparison.OrdinalIgnoreCase );
+
+			float metalness = metal ? 0.85f : weapon ? Math.Clamp( 0.25f + reflects * 0.6f, 0f, 0.8f ) : 0f;
+			if ( metalness > 0f || tight > 0.05f )
+			{
+				material.Set( "g_flMetalness", metalness );
+				byte rough = (byte)Math.Clamp( 255f * ( 0.85f - tight * 0.6f - ( metal || weapon ? 0.15f : 0f ) ), 50f, 230f );
+				material.Set( "Roughness", Grey( rough ) );
+			}
+
 			// Without a texture the material's own colour is all there is to see.
+			// With a texture the colour still counts: the game multiplies the two, which is what keeps its leaves
+			// from glowing a brighter green than they were painted.
 			if ( color is null ) material.Set( "g_vColorTint", tint );
+			else if ( tint.r < 0.98f || tint.g < 0.98f || tint.b < 0.98f )
+				material.Set( "g_vColorTint", new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) ) );
 			if ( alphaTest > 0f ) material.Set( "g_flAlphaTestReference", alphaTest );
 			if ( opacity < 0.995f ) material.Set( "g_flOpacityScale", MathF.Max( opacity, 0.9f ) );
 			return material;
 		}
+	}
+
+	readonly Dictionary<byte, Texture> _greys = new();
+
+	/// <summary>A small picture of one even grey, for surface inputs that are the same all over. Call with the creation lock held.</summary>
+	Texture Grey( byte level )
+	{
+		level = (byte)( level / 8 * 8 );
+		if ( !_greys.TryGetValue( level, out var texture ) )
+			_greys[level] = texture = Solid( AssetPath( $"materials/grey_{level}" ), level, level, level );
+		return texture;
 	}
 
 	static Color ParseColor( string text )

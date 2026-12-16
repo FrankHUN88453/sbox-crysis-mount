@@ -137,6 +137,9 @@ public sealed class TerrainFile
 
 		/// <summary>Where each of the model's three axes ends up, and where its origin does.</summary>
 		public System.Numerics.Vector3 AxisX, AxisY, AxisZ, Position;
+
+		/// <summary>The box the level says it fills once placed: a check on how its placement is read.</summary>
+		public System.Numerics.Vector3 Min, Max;
 	}
 
 	/// <summary>Model file of each kind of plant; empty where a kind has none.</summary>
@@ -261,6 +264,8 @@ public sealed class TerrainFile
 				{
 					Kind = BitConverter.ToUInt16( data, p + 36 ),
 					Material = BitConverter.ToInt32( data, p + 92 ),
+					Min = new System.Numerics.Vector3( BitConverter.ToSingle( data, p + 4 ), BitConverter.ToSingle( data, p + 8 ), BitConverter.ToSingle( data, p + 12 ) ),
+					Max = new System.Numerics.Vector3( BitConverter.ToSingle( data, p + 16 ), BitConverter.ToSingle( data, p + 20 ), BitConverter.ToSingle( data, p + 24 ) ),
 					AxisX = new System.Numerics.Vector3( M( 0 ), M( 4 ), M( 8 ) ),
 					AxisY = new System.Numerics.Vector3( M( 1 ), M( 5 ), M( 9 ) ),
 					AxisZ = new System.Numerics.Vector3( M( 2 ), M( 6 ), M( 10 ) ),

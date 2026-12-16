@@ -143,7 +143,9 @@ public sealed partial class MountedWeapon
 				string rest = animator.FindWith( "idle", kind ) ?? animator.FindWith( "idle", "ironsight" );
 				string move = animator.FindWith( want ? "zoom_in" : "zoom_out", kind ) ?? animator.FindWith( want ? "zoom_in" : "zoom_out", "ironsight" );
 				animator.HoldNamed( want ? rest : null );
-				animator.PlayNamed( 2f, move );
+
+				// A reload takes the weapon down from the eye by itself: lowering it as well would play over the reload.
+				if ( !IsReloading ) animator.PlayNamed( 2f, move );
 			}
 		}
 

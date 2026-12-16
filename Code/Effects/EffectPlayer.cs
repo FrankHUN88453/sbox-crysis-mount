@@ -123,7 +123,8 @@ public static class EffectPlayer
 
 	static void Build( GameMount mount, EffectLayer layer, GameObject parent, bool overlay, float scale, float longest, ref float life )
 	{
-		if ( !layer.Enabled ) return;
+		// A layer switched off draws nothing itself, but the layers under it stand or fall by their own switch:
+		// many effects are a switched-off holder with live layers inside.
 		if ( layer.Draws ) Add( mount, layer, parent, overlay, scale, longest, ref life );
 		foreach ( var child in layer.Children ) Build( mount, child, parent, overlay, scale, longest, ref life );
 	}

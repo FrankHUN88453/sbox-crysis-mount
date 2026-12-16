@@ -102,14 +102,58 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 			// The level's own lighting isn't read, and the map it replaces takes its lights with it:
 			// a plain morning sun and some light from the sky stand in.
+			// The level says what time of day it is and what colour its sun, sky and haze are then. Those numbers set
+			// this engine's own sun, fill light and fog; where the level says nothing, a plain morning stands in.
+			var settings = new Dictionary<string, XmlNode>( StringComparer.OrdinalIgnoreCase );
+			if ( mission is not null )
+			{
+				foreach ( var variable in mission.Descendants( "Variable" ) )
+					if ( variable.Get( "Name" ) is { Length: > 0 } key ) settings[key] = variable;
+			}
+
+			Color Shade( string name, Color fallback )
+			{
+				if ( !settings.TryGetValue( name, out var node ) ) return fallback;
+				var parts = Numbers( node.Get( "Color" ) );
+				return parts.Length == 3 ? new Color( parts[0], parts[1], parts[2] ) : fallback;
+			}
+
+			float Amount( string name, float fallback ) => settings.TryGetValue( name, out var node ) ? node.GetFloat( "Value", fallback ) : fallback;
+
+			// The sun climbs from the horizon at six to overhead at noon; which way it lies comes from the level's sun vector.
+			float hour = mission?.Descendants( "TimeOfDay" ).FirstOrDefault()?.GetFloat( "Time", 9f ) ?? 9f;
+			float climb = Math.Clamp( MathF.Sin( ( hour - 6f ) / 12f * MathF.PI ), 0.15f, 1f );
+			float height = MathF.Asin( climb );
+			var lying = Numbers( mission?.Descendants( "Lighting" ).FirstOrDefault()?.Get( "SunVector" ) );
+			var flat = lying.Length == 3 ? new System.Numerics.Vector2( lying[0], lying[1] ) : new System.Numerics.Vector2( -0.6f, 0.8f );
+			flat = flat.Length() > 0.01f ? System.Numerics.Vector2.Normalize( flat ) : new System.Numerics.Vector2( -0.6f, 0.8f );
+			var falls = new System.Numerics.Vector3( flat.X * MathF.Cos( height ), flat.Y * MathF.Cos( height ), -MathF.Sin( height ) );
+
 			var sun = new GameObject( root, true, "Sun" );
-			sun.LocalRotation = Rotation.From( 48f, 35f, 0f );
+			sun.LocalRotation = Rotation.LookAt( GameMount.ToSceneDirection( falls ) );
 			var sunLight = sun.AddComponent<DirectionalLight>();
-			sunLight.LightColor = new Color( 1f, 0.95f, 0.85f ) * 3.2f;
-			sunLight.SkyColor = new Color( 0.22f, 0.28f, 0.38f );
+			sunLight.LightColor = Shade( "Sun color", new Color( 1f, 0.95f, 0.85f ) ) * Math.Clamp( Amount( "Sun color multiplier", 3.2f ), 1f, 6f );
+			var skyShade = Shade( "Sky color", new Color( 0.42f, 0.6f, 0.79f ) ) * Math.Clamp( Amount( "Sky color multiplier", 0.3f ), 0.1f, 1f );
+			// How much of the sky's light reaches into the shade is a setting of the level's own.
+			float fill = Math.Clamp( mission?.Descendants( "TI_Diffuse" ).FirstOrDefault()?.GetFloat( "TODAmbient", 1f ) ?? 1f, 1f, 3.5f );
+			skyShade *= fill;
+			sunLight.SkyColor = skyShade;
 			sunLight.Shadows = true;
+
+			// Haze: the level's fog colour, thickening with distance up to where the level says its air ends.
+			var haze = new GameObject( root, true, "Haze" ).AddComponent<GradientFog>();
+			var low = Shade( "Fog color", new Color( 0.45f, 0.6f, 0.9f ) );
+			var high = Shade( "Fog color (top)", low );
+			var hazeShade = ( low + high ) * 0.5f;
+			float thick = Math.Clamp( Amount( "Volumetric fog: Global density", 0.1f ), 0.02f, 0.6f );
+			haze.Color = hazeShade.WithAlpha( Math.Clamp( 0.35f + thick * 2.5f, 0.3f, 0.9f ) );
+			haze.StartDistance = 1500f;
+			haze.EndDistance = Math.Clamp( Amount( "Volumetric fog: Ramp end", 8000f ), 1500f, 12000f ) * GameMount.Scale * 0.4f;
+			haze.FalloffExponent = 1.3f;
+			haze.Height = Math.Clamp( Amount( "Volumetric fog: Atmosphere height", 800f ), 100f, 3000f ) * GameMount.Scale;
+			haze.VerticalFalloffExponent = 1f;
 			// Kept low, so that what faces away from the sun stays dark and distant slopes keep their shape.
-			sun.AddComponent<AmbientLight>().Color = new Color( 0.13f, 0.16f, 0.2f );
+			sun.AddComponent<AmbientLight>().Color = skyShade;
 
 			// The game draws its sky from the time of day rather than from a picture; this engine's own day sky stands in.
 			// It goes on an object of its own: on the sun's it would be tipped over with the sun.
@@ -231,8 +275,18 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 					go.LocalScale = new Vector3( sy, sx, sz );
 					fixtures++;
 					if ( AddParts( go, file ) ) continue;
-					go.AddComponent<ModelRenderer>().Model = model;
+					var shown = go.AddComponent<ModelRenderer>();
+					shown.Model = model;
 					go.AddComponent<ModelCollider>().Model = model;
+
+					// A level can dress a thing in another material than its own: the same rock grey on one beach,
+					// coral on another. Done where the thing has a single material to swap.
+					if ( worn.Length > 0 && model.Materials.Count() == 1 && Host.FileExists( PakFile.Normalize( worn ) + ".mtl" ) )
+					{
+						var dress = go.AddComponent<LevelDress>();
+						dress.File = PakFile.Normalize( file );
+						dress.Material = worn;
+					}
 
 					if ( Host.BrokenParts( file ).Count > 0 )
 					{
@@ -619,6 +673,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				var solid = new List<Vector3>();
 				var solidIndices = new List<int>();
 				var solidSounds = new List<byte>();
+				var looks = new Dictionary<int, (Texture Color, Texture Relief, float Period)>();
 				var bounds = new BBox();
 				bool any = false;
 				float squareX = key.Column * square, squareY = key.Row * square;
@@ -630,6 +685,17 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 					if ( !layers.TryGetValue( sector.Surface, out var layer ) )
 						layers[sector.Surface] = layer = (new List<Vertex>(), new List<int>());
 					int first = layer.Vertices.Count, firstSolid = solid.Count;
+
+					// Where the kind of ground has a picture and a relief of its own, those are laid over it every couple
+					// of metres and the colour picture of the whole square only tints them.
+					if ( !looks.TryGetValue( sector.Surface, out var look ) )
+					{
+						look = (null, null, 2.5f);
+						if ( cover is not null && grains.TryGetValue( sector.Surface, out var described ) && described.Material.Length > 0
+							&& Host.LoadSurfaceTextures( described.Material, out var own, out var relief ) )
+							look = (own, relief, 2.5f / described.Scale);
+						looks[sector.Surface] = look;
+					}
 					byte tread = Sound( sector.Surface );
 
 					for ( int ix = 0; ix < n; ix++ )
@@ -650,7 +716,16 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 							// Inside a picture the directions are swapped too: across is y, down is x.
 							var uv = new Vector2( Math.Clamp( ( y - squareY ) / square, 0f, 1f ), Math.Clamp( ( x - squareX ) / square, 0f, 1f ) );
-							layer.Vertices.Add( new Vertex( position, facing, new Vector4( along, 1f ), uv ) );
+							if ( look.Color is null )
+							{
+								layer.Vertices.Add( new Vertex( position, facing, new Vector4( along, 1f ), uv ) );
+							}
+							else
+							{
+								var vertex = new Vertex( position, facing, new Vector4( along, 1f ), new Vector2( ( x - squareX ) / look.Period, ( y - squareY ) / look.Period ) );
+								vertex.TexCoord1 = new Vector4( uv.x, uv.y, 0f, 0f );
+								layer.Vertices.Add( vertex );
+							}
 							solid.Add( position );
 
 							if ( !any ) { bounds = new BBox( position, position ); any = true; }
@@ -693,7 +768,9 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 						repeats = square / ( 2.5f / kind.Scale );
 					}
 
-					materials[surface] = Host.CreateColorMaterial( $"{name}_{surface}", cover, grain, repeats );
+					materials[surface] = looks.TryGetValue( surface, out var rich ) && rich.Color is not null
+						? Host.CreateGroundMaterial( $"{name}_{surface}", rich.Color, rich.Relief, cover )
+						: Host.CreateColorMaterial( $"{name}_{surface}", cover, grain, repeats );
 				}
 
 				lock ( Host.CreateLock )

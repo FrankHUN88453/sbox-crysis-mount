@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -295,6 +295,7 @@ public sealed class CgfFile
 		}
 
 		var used = new HashSet<int>();
+		var placed = new List<(Part Part, Matrix4x4 World)>();
 		foreach ( var node in nodes )
 		{
 			if ( !_chunks.TryGetValue( node.ObjectId, out var obj ) ) continue;
@@ -313,8 +314,24 @@ public sealed class CgfFile
 			if ( part is null ) continue;
 
 			part.NodeName = node.Name;
-			Apply( part, World( node ) );
+			placed.Add( (part, World( node )) );
 			Parts.Add( part );
+		}
+
+		// A model made of several parts needs each put where its node says, or a house falls into a heap.
+		// A model that is one mesh is used as that mesh stands: its node only records where the thing stood
+		// in its maker's scene, which can be a hundred metres from where the game means it to be.
+		int whole = 0;
+		foreach ( var (part, _) in placed )
+		{
+			string name = part.NodeName ?? "";
+			bool extra = name.StartsWith( '$' ) || name.StartsWith( "piece", StringComparison.OrdinalIgnoreCase ) || name.StartsWith( "remain", StringComparison.OrdinalIgnoreCase );
+			if ( !extra ) whole++;
+		}
+
+		if ( ApplyNodeTransforms && whole != 1 )
+		{
+			foreach ( var (part, world) in placed ) Apply( part, world );
 		}
 
 		// Character files have no nodes pointing at their skin mesh.
@@ -327,6 +344,9 @@ public sealed class CgfFile
 			Parts.Add( part );
 		}
 	}
+
+	/// <summary>Only for checking how files are read: leaves every part where its own mesh puts it.</summary>
+	public static bool ApplyNodeTransforms = true;
 
 	static void Apply( Part part, Matrix4x4 world )
 	{

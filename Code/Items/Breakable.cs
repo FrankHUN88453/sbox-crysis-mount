@@ -40,6 +40,8 @@ public sealed class Breakable : Component, Component.IDamageable
 	{
 		if ( IsProxy || _broken ) return;
 
+		if ( Explosive && Ignite( damage ) ) return;
+
 		Health -= damage.Damage;
 		if ( Health > 0f )
 		{
@@ -50,14 +52,56 @@ public sealed class Breakable : Component, Component.IDamageable
 			return;
 		}
 
+		Break( damage.Position == default ? WorldPosition : damage.Position, damage.Attacker );
+	}
+
+	bool _burning;
+	TimeUntil _goesOff;
+	GameObject _litBy;
+
+	/// <summary>
+	/// A drum of fuel that is hit catches fire first and goes off a few seconds later; more hits bring that
+	/// forward, and a blast next to it sets it off at once.
+	/// </summary>
+	bool Ignite( in DamageInfo damage )
+	{
+		if ( damage.Damage >= 60f ) return false;
+
+		if ( _burning )
+		{
+			_goesOff = MathF.Max( 0.2f, _goesOff.Relative - 1f );
+			return true;
+		}
+
+		_burning = true;
+		_litBy = damage.Attacker;
+		_goesOff = Random.Shared.Float( 3f, 5f );
+		Burn( GameObject, _goesOff.Relative );
+		return true;
+	}
+
+	[Rpc.Broadcast]
+	static void Burn( GameObject drum, float seconds )
+	{
+		if ( !drum.IsValid() || Application.IsDedicatedServer ) return;
+		EffectPlayer.Play( "explosions.barrel.burning", drum.WorldPosition + Vector3.Up * 30f, Rotation.LookAt( Vector3.Up ), drum, false, seconds + 1f, 1f, seconds + 1f );
+	}
+
+	protected override void OnFixedUpdate()
+	{
+		if ( IsProxy || !_burning || _broken || !_goesOff ) return;
+		Break( WorldPosition, _litBy );
+	}
+
+	void Break( Vector3 from, GameObject attacker )
+	{
+		if ( _broken ) return;
 		_broken = true;
-		var from = damage.Position == default ? WorldPosition : damage.Position;
 		Shatter( File, WorldTransform, from );
 
 		if ( Explosive )
 		{
 			var centre = WorldPosition + Vector3.Up * 20f;
-			var attacker = damage.Attacker;
 			GameObject.Enabled = false;
 			Weapons.MountedRocket.Detonate( Scene, centre, Vector3.Up, 330f, 160f, attacker, null,
 				"explosions.barrel.explode", $"mount://{GameMount.MountIdent}/sounds/physics/physics_explosions_missiles/missile_explo_close_01.vsnd" );

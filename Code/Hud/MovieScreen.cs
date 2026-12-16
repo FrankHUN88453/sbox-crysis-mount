@@ -18,6 +18,12 @@ public sealed class MovieScreen
 	/// <summary>Hold the movie as it stands instead of playing it on: for a picture that is costly to paint and has no need to move.</summary>
 	public bool Still { get; set; }
 
+	/// <summary>
+	/// How finely the picture is painted against the size it is shown at: 1 paints every pixel of the screen,
+	/// a half paints a quarter as many and stretches them. For large pictures that are only up for a moment.
+	/// </summary>
+	public float Detail { get; set; } = 1f;
+
 	/// <summary>The part of the screen the picture last painted anything into; null before it is painted or when it is empty.</summary>
 	public Rect? Ink { get; private set; }
 
@@ -59,7 +65,8 @@ public sealed class MovieScreen
 	/// </summary>
 	public void Draw( HudPainter hud, Rect stage, Rect screen, float opacity = 1f )
 	{
-		int width = Math.Clamp( (int)MathF.Ceiling( screen.Width ), 1, 2048 ), height = Math.Clamp( (int)MathF.Ceiling( screen.Height ), 1, 2048 );
+		float fine = Math.Clamp( Detail, 0.2f, 1f );
+		int width = Math.Clamp( (int)MathF.Ceiling( screen.Width * fine ), 1, 2048 ), height = Math.Clamp( (int)MathF.Ceiling( screen.Height * fine ), 1, 2048 );
 		if ( _raster is null || _raster.Width != width || _raster.Height != height )
 		{
 			_raster = new MovieRaster( width, height ).For( Movie );
@@ -92,7 +99,7 @@ public sealed class MovieScreen
 					if ( y < y0 ) y0 = y;
 					if ( y > y1 ) y1 = y;
 				}
-			Ink = x1 < 0 ? null : new Rect( screen.Left + x0, screen.Top + y0, x1 - x0 + 2, y1 - y0 + 2 );
+			Ink = x1 < 0 ? null : new Rect( screen.Left + x0 / fine, screen.Top + y0 / fine, ( x1 - x0 + 2 ) / fine, ( y1 - y0 + 2 ) / fine );
 
 			// The middle of whatever the picture leaves open inside itself, such as the round of a scope.
 			double sumX = 0, sumY = 0; long open = 0;
@@ -102,7 +109,7 @@ public sealed class MovieScreen
 					if ( _raster.Pixels[( y * width + x ) * 4 + 3] >= 12 ) continue;
 					sumX += x; sumY += y; open++;
 				}
-			Opening = open < 50 ? null : new Vector2( screen.Left + (float)( sumX / open ), screen.Top + (float)( sumY / open ) );
+			Opening = open < 50 ? null : new Vector2( screen.Left + (float)( sumX / open ) / fine, screen.Top + (float)( sumY / open ) / fine );
 			_stale = false;
 			_sincePaint = 0f;
 		}
@@ -113,10 +120,10 @@ public sealed class MovieScreen
 		{
 			// The movie's text boxes keep a margin of two of its pixels inside their edge, and their words start at the top.
 			float margin = 2f * screen.Height / MathF.Max( 1f, stage.Height );
-			var box = new Rect( screen.Left + text.X + margin, screen.Top + text.Y + margin, MathF.Max( 1f, text.Width - margin * 2f ), MathF.Max( 1f, text.Height - margin * 2f ) );
+			var box = new Rect( screen.Left + text.X / fine + margin, screen.Top + text.Y / fine + margin, MathF.Max( 1f, text.Width / fine - margin * 2f ), MathF.Max( 1f, text.Height / fine - margin * 2f ) );
 			var flags = ( text.Align == 1 ? TextFlag.Right : text.Align == 2 ? TextFlag.CenterHorizontally : TextFlag.Left ) | TextFlag.Top;
 			var color = new Color( text.Color.R, text.Color.G, text.Color.B, text.Color.A * opacity );
-			hud.DrawText( text.Text, MathF.Max( 6f, text.Size * 0.92f ), color, box, flags );
+			hud.DrawText( text.Text, MathF.Max( 6f, text.Size / fine * 0.92f ), color, box, flags );
 		}
 	}
 }

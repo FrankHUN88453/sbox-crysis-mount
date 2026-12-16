@@ -98,7 +98,25 @@ public sealed partial class MountedWeapon
 				if ( Input.Keyboard.Pressed( "up" ) ) _choice = (_choice + Accessories.Count - 1) % Accessories.Count;
 				if ( Input.Keyboard.Pressed( "down" ) ) _choice = (_choice + 1) % Accessories.Count;
 				if ( Input.Keyboard.Pressed( "enter" ) ) Toggle( Accessories[_choice] );
+
+				// The list can be worked with the mouse as well: the row under the pointer is the chosen one,
+				// and a click fits it or takes it off.
+				Mouse.Visibility = MouseVisibility.Visible;
+				_pointerShown = true;
+				int under = RowUnder( Mouse.Position );
+				if ( under >= 0 )
+				{
+					_choice = under;
+					if ( Input.Pressed( "attack1" ) ) Toggle( Accessories[_choice] );
+				}
+
 				DrawFittingList();
+			}
+			else if ( _pointerShown )
+			{
+				// Handed back only once, so that nothing else's wish for the pointer is overruled every frame.
+				_pointerShown = false;
+				Mouse.Visibility = MouseVisibility.Auto;
 			}
 		}
 
@@ -523,6 +541,32 @@ public sealed partial class MountedWeapon
 		if ( _lamp.IsValid() ) _lamp.GameObject.Destroy();
 		_lamp = null;
 		_fitting = false;
+
+		// A weapon put away while its list is open gives the pointer back.
+		if ( _pointerShown )
+		{
+			_pointerShown = false;
+			Mouse.Visibility = MouseVisibility.Auto;
+		}
+	}
+
+	bool _pointerShown;
+
+	/// <summary>Where the list stands on the screen: its left edge, its top, how wide it is and how tall a row.</summary>
+	(float Left, float Top, float Width, float RowHeight) ListPlace()
+	{
+		float scale = Screen.Height / 1080f;
+		float rowHeight = 34f * scale, width = 300f * scale;
+		return (Screen.Width * 0.5f - width - 120f * scale, Screen.Height * 0.5f - Accessories.Count * rowHeight * 0.5f, width, rowHeight);
+	}
+
+	/// <summary>Which row of the list a point of the screen lies on, or -1 for none.</summary>
+	int RowUnder( Vector2 point )
+	{
+		var (left, top, width, rowHeight) = ListPlace();
+		if ( point.x < left || point.x > left + width || point.y < top ) return -1;
+		int row = (int)( ( point.y - top ) / rowHeight );
+		return row < Accessories.Count ? row : -1;
 	}
 
 	/// <summary>The list of what can be fitted, beside the raised weapon.</summary>
@@ -532,9 +576,7 @@ public sealed partial class MountedWeapon
 		if ( !camera.IsValid() ) return;
 
 		float scale = Screen.Height / 1080f;
-		float rowHeight = 34f * scale, width = 300f * scale;
-		float left = Screen.Width * 0.5f - width - 120f * scale;
-		float top = Screen.Height * 0.5f - Accessories.Count * rowHeight * 0.5f;
+		var (left, top, width, rowHeight) = ListPlace();
 		float fade = Math.Min( 1f, _sinceFitting * 5f );
 
 		using var painter = camera.BeginHud();
@@ -562,6 +604,6 @@ public sealed partial class MountedWeapon
 		}
 
 		painter.TextStyle = TextStyle.Default with { FontSize = 13f * scale, Color = Color.White.WithAlpha( 0.5f ), Alignment = TextFlag.LeftTop };
-		painter.Text( "↑ ↓  ·  Enter  ·  T", new Rect( left, top + Accessories.Count * rowHeight + 6f * scale, width, 24f * scale ) );
+		painter.Text( "Click  ·  ↑ ↓  Enter  ·  T", new Rect( left, top + Accessories.Count * rowHeight + 6f * scale, width, 24f * scale ) );
 	}
 }

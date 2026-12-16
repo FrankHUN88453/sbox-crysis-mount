@@ -424,6 +424,31 @@ public sealed class GameMount : BaseGameMount
 	string ResolveTexture( string reference )
 	{
 		if ( string.IsNullOrWhiteSpace( reference ) ) return null;
+
+		// A picture that plays as a run of numbered frames is named by its first and last number and its pace,
+		// as in "beam_##00_03(0.05)"; the first frame stands for the run.
+		int run = reference.IndexOf( "##", StringComparison.Ordinal );
+		if ( run >= 0 )
+		{
+			int end = run + 2;
+			while ( end < reference.Length && char.IsDigit( reference[end] ) ) end++;
+			string firstFrame = reference[( run + 2 )..end];
+			int rest = end;
+			if ( rest < reference.Length && reference[rest] == '_' )
+			{
+				rest++;
+				while ( rest < reference.Length && char.IsDigit( reference[rest] ) ) rest++;
+			}
+
+			if ( rest < reference.Length && reference[rest] == '(' )
+			{
+				int close = reference.IndexOf( ')', rest );
+				if ( close > rest ) rest = close + 1;
+			}
+
+			reference = reference[..run] + firstFrame + reference[rest..];
+		}
+
 		string name = PakFile.Normalize( reference );
 		int dot = name.LastIndexOf( '.' );
 		if ( dot > name.LastIndexOf( '/' ) ) name = name[..dot];
@@ -686,8 +711,8 @@ public sealed class GameMount : BaseGameMount
 			SetSurfaceDefaults( material, null );
 			_black ??= Solid( AssetPath( "materials/black" ), 0, 0, 0 );
 			material.Set( "Roughness", _black );
-			material.Set( "g_vColorTint", tint );
-			material.Set( "g_flOpacityScale", opacity );
+			Put( material, "ColorTint", tint );
+			Put( material, "OpacityScale", opacity );
 			return material;
 		}
 	}
@@ -715,9 +740,9 @@ public sealed class GameMount : BaseGameMount
 				material.Set( "DetailMask", Texture.White );
 				material.Set( "g_tDetailMask", Texture.White );
 				material.Set( "TextureDetailMask", Texture.White );
-				material.Set( "g_flDetailBlendToFull", 0f );
-				material.Set( "g_flDetailBlendFactor", 1f );
-				material.Set( "g_vDetailTexCoordScale", new Vector2( grainRepeats, grainRepeats ) );
+				Put( material, "DetailBlendToFull", 0f );
+				Put( material, "DetailBlendFactor", 1f );
+				Put( material, "DetailTexCoordScale", new Vector2( grainRepeats, grainRepeats ) );
 			}
 
 			return material;
@@ -771,7 +796,7 @@ public sealed class GameMount : BaseGameMount
 
 			// The layering doubles what it multiplies; halving the ground's own picture first leaves the two simply
 			// multiplied, so pale sand keeps its shading instead of burning out to white.
-			material.Set( "g_vColorTint", new Color( 0.62f, 0.62f, 0.62f ) );
+			Put( material, "ColorTint", new Color( 0.62f, 0.62f, 0.62f ) );
 
 			material.Set( "Detail", cover );
 			material.Set( "g_tDetail", cover );
@@ -779,11 +804,11 @@ public sealed class GameMount : BaseGameMount
 			material.Set( "DetailMask", Texture.White );
 			material.Set( "g_tDetailMask", Texture.White );
 			material.Set( "TextureDetailMask", Texture.White );
-			material.Set( "g_bUseSecondaryUvForDetailTexture", true );
-			material.Set( "g_bUseSecondaryUvForDetailMask", true );
-			material.Set( "g_flDetailBlendFactor", 1f );
-			material.Set( "g_flDetailBlendToFull", 0f );
-			material.Set( "g_vDetailTexCoordScale", new Vector2( 1f, 1f ) );
+			Put( material, "UseSecondaryUvForDetailTexture", true );
+			Put( material, "UseSecondaryUvForDetailMask", true );
+			Put( material, "DetailBlendFactor", 1f );
+			Put( material, "DetailBlendToFull", 0f );
+			Put( material, "DetailTexCoordScale", new Vector2( 1f, 1f ) );
 			return material;
 		}
 	}
@@ -942,14 +967,16 @@ public sealed class GameMount : BaseGameMount
 						streak = LoadTexture( found, false );
 				beam.Set( "Color", streak ?? Texture.White );
 				SetSurfaceDefaults( beam, null );
-				beam.Set( "g_vColorTint", new Color( 1f, 0.08f, 0.05f ) );
-				beam.Set( "g_flOpacityScale", streak is null ? 0.1f : 0.3f );
-				beam.Set( "g_flSelfIllumScale", 0.5f );
+				Put( beam, "ColorTint", new Color( 1f, 0.08f, 0.05f ) );
+				// With its own picture the beam fades by itself along its length and across it, so it can be drawn strongly;
+				// without one it is an even slab and has to be kept faint.
+				Put( beam, "OpacityScale", streak is null ? 0.1f : 0.9f );
+				Put( beam, "SelfIllumScale", streak is null ? 0.5f : 3f );
 				return beam;
 			}
 		}
 
-		string diffuse = null, bump = null, named = "", shine = null, fine = null;
+		string diffuse = null, bump = null, named = "", shine = null, fine = null, see = null;
 		XmlNode laid = null, fineLaid = null;
 		var textures = node.Child( "Textures" );
 		if ( textures is not null )
@@ -960,6 +987,7 @@ public sealed class GameMount : BaseGameMount
 				if ( map.Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) { named = texture.Get( "File" ) ?? ""; diffuse = ResolveTexture( named ); }
 				else if ( map.Equals( "Bumpmap", StringComparison.OrdinalIgnoreCase ) || map.Equals( "Normal", StringComparison.OrdinalIgnoreCase ) ) bump = ResolveTexture( texture.Get( "File" ) );
 				else if ( map.Equals( "Specular", StringComparison.OrdinalIgnoreCase ) ) shine = ResolveTexture( texture.Get( "File" ) );
+				else if ( map.Equals( "Opacity", StringComparison.OrdinalIgnoreCase ) ) see = ResolveTexture( texture.Get( "File" ) );
 				else if ( map.Equals( "Detail", StringComparison.OrdinalIgnoreCase ) ) { fine = ResolveTexture( texture.Get( "File" ) ); fineLaid = texture.Child( "TexMod" ); }
 
 				// How a picture is laid on: repeated, shifted, or kept moving.
@@ -968,6 +996,14 @@ public sealed class GameMount : BaseGameMount
 		}
 
 		var color = diffuse is null ? null : LoadTexture( diffuse, false );
+
+		// Some materials keep what is solid and what is see-through in a picture apart from their colours.
+		bool cutout = false;
+		if ( see is not null && diffuse is not null && LoadCutout( diffuse, see ) is { } cut )
+		{
+			color = cut;
+			cutout = true;
+		}
 		var normal = bump is null ? null : LoadTexture( bump, true );
 		if ( color is null ) Unpictured[key] = $"shader {shader}; named '{named}'; found '{diffuse}'; colour {node.Get( "Diffuse" )}";
 
@@ -985,9 +1021,31 @@ public sealed class GameMount : BaseGameMount
 		if ( ( flags & 0x400 ) != 0 || ( flags & 0x2000 ) != 0 ) return null;
 		var tint = ParseColor( node.Get( "Diffuse" ) );
 
+		// Beams of light, flares and the sky itself are drawn by the game in ways of its own; as plain surfaces they are slabs.
+		if ( shader.StartsWith( "Lightbeam", StringComparison.OrdinalIgnoreCase ) || shader.StartsWith( "Light.", StringComparison.OrdinalIgnoreCase ) || shader.StartsWith( "Sky", StringComparison.OrdinalIgnoreCase ) ) return null;
+
+		// Plants are made with the engine's own shader for them, which sways them in the wind and lets light through their leaves.
+		bool plant = UsePlantShader && shader.Equals( "Vegetation", StringComparison.OrdinalIgnoreCase );
+		bool water = shader.StartsWith( "Water", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Liquid", StringComparison.OrdinalIgnoreCase );
+		bool cloud = shader.Contains( "Cloud", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "VolumeObject", StringComparison.OrdinalIgnoreCase );
+		bool lightish = shader.Contains( "particles", StringComparison.OrdinalIgnoreCase ) || shader.Contains( "beam", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Hologram", StringComparison.OrdinalIgnoreCase )
+			|| shader.Equals( "Muzzleflash", StringComparison.OrdinalIgnoreCase ) || shader.StartsWith( "Fx_", StringComparison.OrdinalIgnoreCase );
+		bool screen = shader.Equals( "Monitor", StringComparison.OrdinalIgnoreCase );
+		bool ice = shader.Equals( "Ice", StringComparison.OrdinalIgnoreCase );
+		bool eye = shader.Contains( "Eye", StringComparison.OrdinalIgnoreCase );
+
+		// Walls, rocks and the like whose material asks for the shading kept at the model's vertices are made with
+		// this mount's own shader, which lays that shading on; the engine's stock one has no place for it.
+		string asks = node.Get( "StringGenMask", "" );
+		bool asksShade = asks.Contains( "%VERTCOLORS", StringComparison.OrdinalIgnoreCase );
+		bool asksDepth = asks.Contains( "%PARALLAX_OCCLUSION_MAPPING", StringComparison.OrdinalIgnoreCase ) || asks.Contains( "%OFFSET_BUMP_MAPPING", StringComparison.OrdinalIgnoreCase ) || asks.Contains( "%OFFSETBUMPMAPPING", StringComparison.OrdinalIgnoreCase );
+		bool shaded = UseOwnShader && ( asksShade || asksDepth ) && !plant && !water && !cloud && !lightish
+			&& !shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase )
+			&& ( key.StartsWith( "objects/library", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "objects/natural", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "materials/", StringComparison.OrdinalIgnoreCase ) );
+
 		lock ( _createLock )
 		{
-			var material = Material.Create( AssetPath( "materials/" + key ), "shaders/complex.shader" );
+			var material = Material.Create( AssetPath( "materials/" + key ), plant ? "shaders/foliage.shader" : shaded ? "shaders/crytek/surface.shader" : "shaders/complex.shader" );
 			// Each of the game's shaders stands for a kind of stuff, and each kind is shown in its own way:
 			// glass is seen through, leaves are cut out by their picture, cloth and skin are dull, metal gleams.
 			bool glass = shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase );
@@ -996,21 +1054,145 @@ public sealed class GameMount : BaseGameMount
 
 			if ( glass ) material.SetFeature( "F_TRANSLUCENT", 1 );
 			else if ( alphaTest > 0f ) material.SetFeature( "F_ALPHA_TEST", 1 );
-			else if ( opacity < 0.995f || overlay ) material.SetFeature( "F_TRANSLUCENT", 1 );
+			else if ( opacity < 0.995f || overlay || cutout ) material.SetFeature( "F_TRANSLUCENT", 1 );
 
 			material.Set( "Color", color ?? Texture.White );
 			SetSurfaceDefaults( material, normal );
+
+			if ( shaded )
+			{
+				// The same things the stock shader is told, under this shader's own names for them.
+				bool ofMetal = shader.Equals( "Metal", StringComparison.OrdinalIgnoreCase );
+				float keen = Math.Clamp( node.GetFloat( "Shininess", 0f ) / 255f, 0f, 1f );
+				if ( !ApplyShine( material, shine, node, false ) )
+					material.Set( "Roughness", Grey( (byte)Math.Clamp( 255f * ( 0.85f - keen * 0.6f - ( ofMetal ? 0.15f : 0f ) ), ofMetal ? 50f : 105f, 230f ) ) );
+				material.Set( "Metalness", ofMetal ? 0.85f : 0f );
+
+				var hue = color is null ? tint : new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) );
+				material.Set( "TintColor", new Vector3( hue.r, hue.g, hue.b ) );
+				material.Set( "VertexShade", asksShade ? 1f : 0f );
+
+				if ( laid is not null && laid.Attributes.Count > 0 )
+				{
+					float across = laid.GetFloat( "TileU", 1f ), down = laid.GetFloat( "TileV", 1f );
+					material.Set( "Repeats", new Vector2( MathF.Abs( across ) < 0.001f ? 1f : across, MathF.Abs( down ) < 0.001f ? 1f : down ) );
+					material.Set( "Shift", new Vector2( laid.GetFloat( "OffsetU", 0f ), laid.GetFloat( "OffsetV", 0f ) ) );
+					material.Set( "Slide", new Vector2( laid.GetInt( "TexMod_UOscillatorType", 0 ) == 1 ? laid.GetFloat( "TexMod_UOscillatorRate", 0f ) : 0f, laid.GetInt( "TexMod_VOscillatorType", 0 ) == 1 ? laid.GetFloat( "TexMod_VOscillatorRate", 0f ) : 0f ) );
+				}
+
+				var pattern = fine is null ? null : LoadTexture( fine, false );
+				material.Set( "Detail", pattern ?? Grey( 128 ) );
+				if ( pattern is not null )
+				{
+					float fineAcross = fineLaid?.GetFloat( "TileU", 1f ) ?? 1f, fineDown = fineLaid?.GetFloat( "TileV", 1f ) ?? 1f;
+					material.Set( "DetailRepeats", new Vector2( MathF.Abs( fineAcross ) < 0.001f ? 1f : fineAcross, MathF.Abs( fineDown ) < 0.001f ? 1f : fineDown ) );
+					material.Set( "DetailStrength", Math.Clamp( node.Child( "PublicParams" )?.GetFloat( "DetailTextureStrength", 0.5f ) ?? 0.5f, 0.15f, 0.8f ) );
+				}
+
+				float lit = node.GetFloat( "GlowAmount", 0f );
+				if ( lit >= 0.05f ) material.Set( "GlowStrength", 0.6f + Math.Clamp( lit, 0f, 1f ) * 1.4f );
+
+				// Cut out by its picture, seen through, or drawn from both sides: this shader's switches go by their own names.
+				if ( alphaTest > 0f )
+				{
+					material.SetFeature( "CutOut", 1 );
+					material.Set( "CutOut", true );
+					material.Set( "CutAt", Math.Clamp( alphaTest, 0.01f, 0.99f ) );
+				}
+				else if ( opacity < 0.995f || overlay || cutout )
+				{
+					material.SetFeature( "SeeThrough", 1 );
+					material.Set( "SeeThrough", true );
+					material.Set( "Solidity", opacity < 0.995f ? MathF.Max( opacity, 0.9f ) : 1f );
+				}
+
+				if ( ( flags & 0x2 ) != 0 )
+				{
+					material.SetFeature( "BothSides", 1 );
+					material.Set( "BothSides", true );
+				}
+
+				// Depth: the game's files say how deep; how high each point stands is taken from how bright the picture is
+				// there, which holds for planks, bricks and stones, whose gaps are dark.
+				var stands = asksDepth && diffuse is not null ? LoadHeight( diffuse ) : null;
+				material.Set( "Height", stands ?? Grey( 255 ) );
+				if ( stands is not null )
+				{
+					var said = node.Child( "PublicParams" );
+					float deep = said?.GetFloat( "PomDisplacement", said.GetFloat( "ObmDisplacement", said.GetFloat( "BumpOffset", 0.02f ) ) ) ?? 0.02f;
+					material.Set( "Depth", Math.Clamp( MathF.Abs( deep ), 0.006f, 0.035f ) );
+				}
+				return material;
+			}
+
+			if ( plant )
+			{
+				// Roughness, metal and shade in one picture, as that shader wants them: rough, not metal, unshaded.
+				_plantSurface ??= Solid( AssetPath( "materials/plant_surface" ), 205, 0, 255 );
+				material.Set( "Rma", _plantSurface );
+				bool leafy = node.Get( "StringGenMask", "" ).Contains( "%LEAVES", StringComparison.OrdinalIgnoreCase ) || node.Get( "StringGenMask", "" ).Contains( "%GRASS", StringComparison.OrdinalIgnoreCase ) || alphaTest > 0f;
+				if ( leafy ) material.SetFeature( "F_RENDER_BACKFACES", 1 );
+				if ( leafy ) material.SetFeature( "F_TRANSMISSIVE", 1 );
+
+				// The whole plant leans with the wind from its foot up, more the higher it reaches.
+				material.SetFeature( "F_FOLIAGE_ANIMATION", 2 );
+				Put( material, "SwayStrength", 2.5f );
+				Put( material, "SwaySpeed", 0.8f );
+				Put( material, "TransmissionScale", 1.2f );
+				Put( material, "MinRoughness", 0.6f );
+				if ( alphaTest > 0f )
+				{
+					// This shader cuts lower the further off a plant is, to keep distant crowns full. The game's leaf pictures
+					// are not empty around the leaves, only faint, and a lower cut turns each sheet of leaves into a solid shape.
+					// So the picture is given a see-through part that is truly empty below the material's own cut, and the
+					// distances at which the cut is lowered are pushed out as far as they go.
+					if ( diffuse is not null && LoadLeafPicture( diffuse, alphaTest ) is { } cutLeaves ) material.Set( "Color", cutLeaves );
+					Put( material, "AlphaTestReference", 0.35f );
+					Put( material, "AlphaDistanceStart", 5000f );
+					Put( material, "AlphaDistanceEnd", 10000f );
+				}
+				var green = color is null ? tint : new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) );
+				material.Set( "TintColor", green );
+				material.Set( "g_flTintColor", green );
+				return material;
+			}
+
+			if ( water || cloud || lightish )
+			{
+				// Water is seen through and smooth; cloud is soft and lit by itself; beams and sparks add their light to what is behind them.
+				material.SetFeature( "F_TRANSLUCENT", 1 );
+				if ( lightish ) material.SetFeature( "F_ADDITIVE_BLEND", 1 );
+				if ( cloud || lightish )
+				{
+					material.SetFeature( "F_SELF_ILLUM", 1 );
+					material.Set( "SelfIllumMask", Grey( (byte)( lightish ? 220 : 110 ) ) );
+					Put( material, "SelfIllumScale", lightish ? 1.5f : 0.6f );
+				}
+				material.Set( "Roughness", Grey( (byte)( water ? 24 : 230 ) ) );
+				Put( material, "ColorTint", color is null ? tint : Color.White );
+				Put( material, "OpacityScale", water ? Math.Clamp( opacity < 0.995f ? opacity : 0.55f, 0.25f, 0.8f ) : Math.Clamp( opacity, 0.3f, 1f ) );
+				ApplyLaying( material, laid );
+				return material;
+			}
 
 			if ( glass )
 			{
 				// Glass keeps whatever colour it has and lets the rest through; smooth, so it catches the light.
 				material.Set( "Roughness", Grey( 32 ) );
-				material.Set( "g_vColorTint", color is null ? tint : new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) ) );
-				material.Set( "g_flOpacityScale", Math.Clamp( opacity < 0.995f ? opacity : 0.4f, 0.2f, 0.75f ) );
+				Put( material, "ColorTint", color is null ? tint : new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) ) );
+				Put( material, "OpacityScale", Math.Clamp( opacity < 0.995f ? opacity : 0.4f, 0.2f, 0.75f ) );
 				return material;
 			}
 
 			if ( soft ) material.Set( "Roughness", Grey( 232 ) );
+			if ( ice ) material.Set( "Roughness", Grey( 40 ) );
+			if ( eye ) material.Set( "Roughness", Grey( 28 ) );
+			if ( screen )
+			{
+				material.SetFeature( "F_SELF_ILLUM", 1 );
+				material.Set( "SelfIllumMask", Grey( 200 ) );
+				Put( material, "SelfIllumScale", 1.2f );
+			}
 
 			ApplyLaying( material, laid );
 			bool shaped = ApplyShine( material, shine, node, soft );
@@ -1027,8 +1209,8 @@ public sealed class GameMount : BaseGameMount
 				{
 					material.SetFeature( "F_SELF_ILLUM", 1 );
 					material.Set( "SelfIllumMask", Grey( 72 ) );
-					material.Set( "g_vSelfIllumTint", new Color( glow.r / brightest, glow.g / brightest, glow.b / brightest ) );
-					material.Set( "g_flSelfIllumScale", Math.Clamp( 0.4f + extras.GetFloat( "SparksMultiplier", 5f ) * 0.04f, 0.4f, 1.4f ) );
+					Put( material, "SelfIllumTint", new Color( glow.r / brightest, glow.g / brightest, glow.b / brightest ) );
+					Put( material, "SelfIllumScale", Math.Clamp( 0.4f + extras.GetFloat( "SparksMultiplier", 5f ) * 0.04f, 0.4f, 1.4f ) );
 				}
 			}
 
@@ -1044,25 +1226,33 @@ public sealed class GameMount : BaseGameMount
 			float metalness = metal ? 0.85f : weapon ? Math.Clamp( 0.12f + reflects * 0.3f, 0f, 0.42f ) : 0f;
 			if ( !soft && !leaves && ( metalness > 0f || tight > 0.05f ) )
 			{
-				material.Set( "g_flMetalness", metalness );
+				Put( material, "Metalness", metalness );
 				byte rough = (byte)Math.Clamp( 255f * ( 0.85f - tight * 0.6f - ( metal ? 0.15f : weapon ? 0.05f : 0f ) ), metal ? 50f : 105f, 230f );
 				// A picture of where the thing shines says more than one evenness for the whole of it.
 				if ( !shaped ) material.Set( "Roughness", Grey( rough ) );
 			}
 
+			// What the material says mirrors its surroundings is made smooth enough to show them, by as much as it says.
+			if ( !soft && !leaves && node.Get( "StringGenMask", "" ).Contains( "%ENVIRONMENT_MAP", StringComparison.OrdinalIgnoreCase ) )
+			{
+				float mirror = Math.Clamp( extras?.GetFloat( "EnvMapAmount", extras.GetFloat( "ReflectionAmount", 0.5f ) ) ?? 0.5f, 0.1f, 1f );
+				Put( material, "Metalness", MathF.Max( metalness, 0.15f + 0.35f * mirror ) );
+				if ( !shaped ) material.Set( "Roughness", Grey( (byte)( 150f - 95f * mirror ) ) );
+			}
+
 			// Without a texture the material's own colour is all there is to see.
 			// With a texture the colour still counts: the game multiplies the two, which is what keeps its leaves
 			// from glowing a brighter green than they were painted.
-			if ( color is null ) material.Set( "g_vColorTint", tint );
+			if ( color is null ) Put( material, "ColorTint", tint );
 			else if ( tint.r < 0.98f || tint.g < 0.98f || tint.b < 0.98f )
-				material.Set( "g_vColorTint", new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) ) );
-			if ( alphaTest > 0f ) material.Set( "g_flAlphaTestReference", alphaTest );
+				Put( material, "ColorTint", new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) ) );
+			if ( alphaTest > 0f ) Put( material, "AlphaTestReference", alphaTest );
 
 			// Leaves are single sheets seen from both sides, and so is anything the game marks as two sided:
 			// drawn from the front only, a crown seen from below is half missing.
 			bool sheet = ( flags & 0x2 ) != 0 || node.Get( "StringGenMask", "" ).Contains( "%LEAVES", StringComparison.OrdinalIgnoreCase );
 			if ( sheet ) material.SetFeature( "F_RENDER_BACKFACES", 1 );
-			if ( opacity < 0.995f ) material.Set( "g_flOpacityScale", MathF.Max( opacity, 0.9f ) );
+			if ( opacity < 0.995f ) Put( material, "OpacityScale", MathF.Max( opacity, 0.9f ) );
 			return material;
 		}
 	}
@@ -1084,15 +1274,15 @@ public sealed class GameMount : BaseGameMount
 		float across = laid.GetFloat( "TileU", 1f ), down = laid.GetFloat( "TileV", 1f );
 		if ( MathF.Abs( across ) < 0.001f ) across = 1f;
 		if ( MathF.Abs( down ) < 0.001f ) down = 1f;
-		if ( across != 1f || down != 1f ) material.Set( "g_vTexCoordScale", new Vector2( across, down ) );
+		if ( across != 1f || down != 1f ) Put( material, "TexCoordScale", new Vector2( across, down ) );
 
 		float shiftU = laid.GetFloat( "OffsetU", 0f ), shiftV = laid.GetFloat( "OffsetV", 0f );
-		if ( shiftU != 0f || shiftV != 0f ) material.Set( "g_vTexCoordOffset", new Vector2( shiftU, shiftV ) );
+		if ( shiftU != 0f || shiftV != 0f ) Put( material, "TexCoordOffset", new Vector2( shiftU, shiftV ) );
 
 		// The game has several ways of moving a picture; the steady slide is the one that carries over as it is.
 		float slideU = laid.GetInt( "TexMod_UOscillatorType", 0 ) == 1 ? laid.GetFloat( "TexMod_UOscillatorRate", 0f ) : 0f;
 		float slideV = laid.GetInt( "TexMod_VOscillatorType", 0 ) == 1 ? laid.GetFloat( "TexMod_VOscillatorRate", 0f ) : 0f;
-		if ( slideU != 0f || slideV != 0f ) material.Set( "g_vTexCoordScrollSpeed", new Vector2( slideU, slideV ) );
+		if ( slideU != 0f || slideV != 0f ) Put( material, "TexCoordScrollSpeed", new Vector2( slideU, slideV ) );
 	}
 
 	readonly ConcurrentDictionary<string, Texture> _shines = new();
@@ -1160,9 +1350,9 @@ public sealed class GameMount : BaseGameMount
 		material.Set( "DetailMask", Texture.White );
 		material.Set( "g_tDetailMask", Texture.White );
 		material.Set( "TextureDetailMask", Texture.White );
-		material.Set( "g_flDetailBlendFactor", Math.Clamp( strength, 0.15f, 0.8f ) );
-		material.Set( "g_flDetailBlendToFull", 0f );
-		material.Set( "g_vDetailTexCoordScale", new Vector2( across, down ) );
+		Put( material, "DetailBlendFactor", Math.Clamp( strength, 0.15f, 0.8f ) );
+		Put( material, "DetailBlendToFull", 0f );
+		Put( material, "DetailTexCoordScale", new Vector2( across, down ) );
 	}
 
 	/// <summary>
@@ -1179,9 +1369,126 @@ public sealed class GameMount : BaseGameMount
 		float strength = Math.Clamp( MathF.Max( amount, lit ? MathF.Max( own.r, MathF.Max( own.g, own.b ) ) : 0f ), 0.1f, 1f );
 		material.SetFeature( "F_SELF_ILLUM", 1 );
 		material.Set( "SelfIllumMask", Grey( (byte)( 60f + strength * 190f ) ) );
-		if ( lit && amount < 0.05f && pictured ) material.Set( "g_vSelfIllumTint", new Color( own.r, own.g, own.b ) );
-		material.Set( "g_flSelfIllumScale", 0.6f + strength * 1.4f );
+		if ( lit && amount < 0.05f && pictured ) Put( material, "SelfIllumTint", new Color( own.r, own.g, own.b ) );
+		Put( material, "SelfIllumScale", 0.6f + strength * 1.4f );
 	}
+
+	/// <summary>
+	/// A material's colours with its separate picture of what is solid laid in as their see-through part.
+	/// Null when either can't be read.
+	/// </summary>
+	Texture LoadCutout( string colours, string solid )
+	{
+		return _shines.GetOrAdd( $"cut:{colours}:{solid}", _ =>
+		{
+			try
+			{
+				var rgba = DecodePixels( colours, false, out int width, out int height );
+				var mask = DecodePixels( solid, false, out int maskWidth, out int maskHeight );
+				if ( rgba is null || mask is null || width == 0 || height == 0 || maskWidth == 0 || maskHeight == 0 ) return null;
+
+				var pixels = new byte[rgba.Length];
+				for ( int y = 0; y < height; y++ )
+				{
+					int my = y * maskHeight / height;
+					for ( int x = 0; x < width; x++ )
+					{
+						int at = ( y * width + x ) * 4, from = ( my * maskWidth + x * maskWidth / width ) * 4;
+						pixels[at] = rgba[at];
+						pixels[at + 1] = rgba[at + 1];
+						pixels[at + 2] = rgba[at + 2];
+						pixels[at + 3] = (byte)( ( mask[from] + mask[from + 1] + mask[from + 2] ) / 3 );
+					}
+				}
+
+				return Texture.Create( width, height, ImageFormat.RGBA8888 ).WithName( AssetPath( "cutout/" + colours ) ).WithData( pixels ).WithMips().Finish();
+			}
+			catch ( Exception )
+			{
+				return null;
+			}
+		} );
+	}
+
+	/// <summary>
+	/// A leaf picture with everything fainter than the material's cut made fully empty, and the rest stretched
+	/// over the whole range, so that no cut however low can bring the surround of the leaves back.
+	/// </summary>
+	Texture LoadLeafPicture( string colours, float cut )
+	{
+		return _shines.GetOrAdd( $"leaf:{colours}:{cut:0.00}", _ =>
+		{
+			try
+			{
+				var rgba = DecodePixels( colours, false, out int width, out int height );
+				if ( rgba is null || width == 0 || height == 0 ) return null;
+
+				float floor = Math.Clamp( cut, 0.05f, 0.9f ) * 255f;
+				for ( int i = 3; i < rgba.Length; i += 4 )
+					rgba[i] = rgba[i] < floor ? (byte)0 : (byte)Math.Clamp( 90f + ( rgba[i] - floor ) / ( 255f - floor ) * 165f, 0f, 255f );
+
+				return Texture.Create( width, height, ImageFormat.RGBA8888 ).WithName( AssetPath( "leaves/" + colours ) ).WithData( rgba ).WithMips().Finish();
+			}
+			catch ( Exception )
+			{
+				return null;
+			}
+		} );
+	}
+
+	/// <summary>
+	/// How high each point of a surface stands, taken from how bright its picture is there and spread over the
+	/// whole range from lowest to highest. A stand-in for a height picture the game's files don't carry.
+	/// </summary>
+	Texture LoadHeight( string colours )
+	{
+		return _shines.GetOrAdd( $"height:{colours}", _ =>
+		{
+			try
+			{
+				var rgba = DecodePixels( colours, false, out int width, out int height );
+				if ( rgba is null || width == 0 || height == 0 ) return null;
+
+				float low = 255f, high = 0f;
+				for ( int i = 0; i < rgba.Length; i += 4 )
+				{
+					float light = rgba[i] * 0.3f + rgba[i + 1] * 0.59f + rgba[i + 2] * 0.11f;
+					if ( light < low ) low = light;
+					if ( light > high ) high = light;
+				}
+
+				float span = MathF.Max( high - low, 1f );
+				var pixels = new byte[rgba.Length];
+				for ( int i = 0; i < rgba.Length; i += 4 )
+				{
+					float light = rgba[i] * 0.3f + rgba[i + 1] * 0.59f + rgba[i + 2] * 0.11f;
+					byte level = (byte)Math.Clamp( ( light - low ) / span * 255f, 0f, 255f );
+					pixels[i] = pixels[i + 1] = pixels[i + 2] = level;
+					pixels[i + 3] = 255;
+				}
+
+				return Texture.Create( width, height, ImageFormat.RGBA8888 ).WithName( AssetPath( "height/" + colours ) ).WithData( pixels ).WithMips().Finish();
+			}
+			catch ( Exception )
+			{
+				return null;
+			}
+		} );
+	}
+
+	/// <summary>Make materials that ask for vertex shading with this mount's own shader. Off, they are made like the rest and go without it.</summary>
+	public static bool UseOwnShader { get; set; } = true;
+
+	/// <summary>Make plants with the engine's own plant shader. Off, they are made like everything else and stand still.</summary>
+	public static bool UsePlantShader { get; set; } = true;
+
+	Texture _plantSurface;
+
+	// The engine's shaders have gone by two ways of naming their settings; a setting is given under both.
+	static void Put( Material material, string name, float value ) { material.Set( name, value ); material.Set( "g_fl" + name, value ); }
+	static void Put( Material material, string name, Vector2 value ) { material.Set( name, value ); material.Set( "g_v" + name, value ); }
+	static void Put( Material material, string name, Color value ) { material.Set( name, value ); material.Set( "g_v" + name, value ); }
+	static void Put( Material material, string name, bool value ) { material.Set( name, value ); material.Set( "g_b" + name, value ); }
 
 	readonly Dictionary<byte, Texture> _greys = new();
 

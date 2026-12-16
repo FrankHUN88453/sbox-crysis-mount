@@ -13,10 +13,21 @@ Work in progress, and rough. It was developed against the `island` level and the
 ## Installing
 
 1. Install Crysis Remastered through Steam.
-2. Download the release zip and extract it so that the files end up in `<s&box install>/mounts/Crysis/` (the folder holding `crysis.sbproj`).
+2. Download the release zip and extract it into `<s&box install>/mounts/`. It is laid out like the mounts that ship with s&box:
+
+   ```
+   mounts/Crysis/
+     Assets/
+     Mounts/
+     package.local.crysis.dll
+   ```
 3. Start s&box. The mount appears in the mount list as *Crysis Remastered*; enable it.
 
-Changes to weapons, prefabs or levels are cached by the engine; restart s&box after updating the mount.
+Restart s&box after updating the mount.
+
+### From source
+
+To work on the mount instead, clone this repository into `<s&box install>/mounts/Crysis/` (so that `mounts/Crysis/crysis.sbproj` exists) and remove any `package.local.crysis.dll` from that folder. The editor compiles it on start and again whenever a file changes. Changes to weapons, prefabs or levels are cached by the engine, so those still need a restart.
 
 ## What it reads
 

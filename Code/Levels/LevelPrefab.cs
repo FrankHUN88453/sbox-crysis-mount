@@ -1,0 +1,726 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using CrysisMount.Formats;
+using Sandbox;
+using Sandbox.Mounting;
+
+namespace CrysisMount.Levels;
+
+/// <summary>
+/// Part of one of the game's levels as something to spawn: the ground around the level's starting point
+/// and the objects the level places on it. What is read is the terrain's heights and the level's list of
+/// placed objects. The plants and buildings kept in the compiled terrain file, water, lighting, scripts
+/// and characters are not.
+/// </summary>
+public sealed class LevelPrefab : ResourceLoader<GameMount>
+{
+	/// <summary>How far from the starting point grass and other small ground cover is brought in, in metres.</summary>
+	const float Reach = 500f;
+
+	readonly string _level;
+
+	LevelPrefab( string level ) => _level = level;
+
+	public static int AddAll( GameMount mount, MountContext context )
+	{
+		var names = new List<string>();
+		try
+		{
+			names.AddRange( mount.LevelNames() );
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't list the levels: {e.Message}" );
+		}
+
+		foreach ( var name in names )
+		{
+			var loader = new LevelPrefab( name );
+			loader.Tags.Add( "level" );
+			context.Add( ResourceType.PrefabFile, $"levels/{name.ToLowerInvariant()}.prefab", loader );
+		}
+
+		return names.Count;
+	}
+
+	sealed class Placed
+	{
+		public System.Numerics.Vector3 Position;
+		public System.Numerics.Quaternion Rotation = System.Numerics.Quaternion.Identity;
+		public System.Numerics.Vector3 Scale = System.Numerics.Vector3.One;
+		public string Model;
+		public string Name;
+
+		/// <summary>Whether the level means it to be pushed about rather than to stand fixed.</summary>
+		public bool Loose;
+	}
+
+	protected override object Load()
+	{
+		TerrainFile terrain = null;
+		XmlNode mission = null, levelData = null;
+
+		using ( var pak = Host.OpenLevel( _level ) )
+		{
+			foreach ( var entry in pak.Entries )
+			{
+				try
+				{
+					if ( entry.Name == "terrain/terrain.dat" ) terrain = new TerrainFile( entry.Read() );
+					else if ( entry.Name == "leveldata.xml" ) levelData = XmlNode.Parse( entry.Read() );
+					else if ( mission is null && entry.Name.StartsWith( "mission_" ) && entry.Name.EndsWith( ".xml" ) ) mission = XmlNode.Parse( entry.Read() );
+				}
+				catch ( Exception e )
+				{
+					Log.Warning( $"Crysis: couldn't read {entry.Name} of {_level}: {e.Message}" );
+				}
+			}
+		}
+
+		var placed = mission is null ? new List<Placed>() : ReadObjects( mission );
+		var centre = FindStart( mission, placed, terrain );
+		float ground = terrain?.HeightAt( centre.X, centre.Y ) ?? centre.Z;
+		var origin = new System.Numerics.Vector3( centre.X, centre.Y, ground );
+
+		var builder = new PrefabBuilder().WithName( Path )
+			.WithMetadata( "Title", _level )
+			.WithMetadata( "Group", Host.Title );
+
+		using ( builder.Scope() )
+		{
+			var root = new GameObject( false, _level );
+
+			// Somewhere to come back to after dying, at the level's own starting point.
+			var start = new GameObject( root, true, "Start" );
+			start.LocalPosition = Vector3.Up * 40f;
+			start.AddComponent<SpawnPoint>();
+
+			// The level's own lighting isn't read, and the map it replaces takes its lights with it:
+			// a plain morning sun and some light from the sky stand in.
+			var sun = new GameObject( root, true, "Sun" );
+			sun.LocalRotation = Rotation.From( 48f, 35f, 0f );
+			var sunLight = sun.AddComponent<DirectionalLight>();
+			sunLight.LightColor = new Color( 1f, 0.95f, 0.85f ) * 3.2f;
+			sunLight.SkyColor = new Color( 0.22f, 0.28f, 0.38f );
+			sunLight.Shadows = true;
+			// Kept low, so that what faces away from the sun stays dark and distant slopes keep their shape.
+			sun.AddComponent<AmbientLight>().Color = new Color( 0.13f, 0.16f, 0.2f );
+
+			// The game draws its sky from the time of day rather than from a picture; this engine's own day sky stands in.
+			var sky = Material.Load( "materials/skybox/skybox_day_01.vmat" );
+			if ( sky.IsValid() )
+			{
+				var skyBox = sun.AddComponent<SkyBox2D>();
+				skyBox.SkyMaterial = sky;
+				skyBox.SkyIndirectLighting = true;
+			}
+
+			int sectors = 0;
+			if ( terrain is not null )
+			{
+				var groundObject = new GameObject( root, true, "Ground" );
+				foreach ( var model in BuildGround( terrain, origin, out sectors ) )
+				{
+					var piece = new GameObject( groundObject, true, "Ground" );
+					piece.AddComponent<ModelRenderer>().Model = model;
+					piece.AddComponent<ModelCollider>().Model = model;
+				}
+
+				AddSea( root, terrain, origin );
+			}
+
+			int count = 0;
+			var things = new GameObject( root, true, "Objects" );
+			foreach ( var item in placed )
+			{
+				var model = Model.Load( Host.AssetPath( GameMount.ModelPath( item.Model ) ) );
+				if ( !model.IsValid() || model.IsError ) continue;
+
+				var go = new GameObject( things, true, item.Name );
+				go.LocalPosition = GameMount.ToScene( item.Position - origin );
+				go.LocalRotation = GameMount.ToSceneRotation( item.Rotation );
+				go.LocalScale = new Vector3( item.Scale.Y, item.Scale.X, item.Scale.Z );
+				if ( AddParts( go, item.Model ) ) { count++; continue; }
+				go.AddComponent<ModelRenderer>().Model = model;
+				go.AddComponent<ModelCollider>().Model = model;
+
+				// Small loose things can be shoved and knocked over; they rest until something touches them.
+				var extent = model.Bounds.Size * go.LocalScale;
+				if ( item.Loose && MathF.Max( extent.x, MathF.Max( extent.y, extent.z ) ) < 110f )
+				{
+					go.AddComponent<Rigidbody>().StartAsleep = true;
+					go.AddComponent<Items.Loose>();
+				}
+
+				// Whatever the game made breakable carries its broken state with it.
+				if ( Host.BrokenParts( item.Model ).Count > 0 )
+				{
+					var breakable = go.AddComponent<Items.Breakable>();
+					breakable.File = item.Model;
+					breakable.Health = Math.Clamp( extent.Length * 0.6f, 15f, 120f );
+					breakable.Explosive = item.Model.Contains( "explosive", StringComparison.OrdinalIgnoreCase ) || item.Model.Contains( "fuel", StringComparison.OrdinalIgnoreCase );
+				}
+
+				count++;
+			}
+
+			int plants = 0, fixtures = 0;
+			if ( terrain is not null )
+			{
+				var models = new Dictionary<string, Model>();
+				Model Find( string file )
+				{
+					if ( string.IsNullOrEmpty( file ) ) return null;
+
+					// Pieces cut for this level live in its own archive.
+					string name = PakFile.Normalize( file );
+					if ( name.StartsWith( "%level%/" ) ) name = $"levels/{_level.ToLowerInvariant()}/{name[8..]}";
+					if ( models.TryGetValue( name, out var known ) ) return known;
+
+					Model loaded = null;
+					if ( Host.FileExists( name ) && !IsHelper( name ) )
+					{
+						loaded = Model.Load( Host.AssetPath( GameMount.ModelPath( name ) ) );
+						if ( !loaded.IsValid() || loaded.IsError ) loaded = null;
+					}
+
+					models[name] = loaded;
+					return loaded;
+				}
+
+				var fixed_ = new GameObject( root, true, "Fixtures" );
+				foreach ( var fixture in terrain.Fixtures )
+				{
+					if ( fixture.Kind < 0 || fixture.Kind >= terrain.FixtureModels.Count ) continue;
+
+					string file = terrain.FixtureModels[fixture.Kind];
+					if ( file.Contains( "shadowproxy", StringComparison.OrdinalIgnoreCase ) || file.Contains( "lightshapes", StringComparison.OrdinalIgnoreCase ) ) continue;
+
+					// Blocks the level's makers placed only to stop the player wear a material that marks them as never drawn.
+					string worn = fixture.Material >= 0 && fixture.Material < terrain.FixtureMaterials.Count ? terrain.FixtureMaterials[fixture.Material] : "";
+					if ( worn.Contains( "collision_proxy", StringComparison.OrdinalIgnoreCase ) || worn.Contains( "nodraw", StringComparison.OrdinalIgnoreCase ) ) continue;
+
+					var model = Find( file );
+					if ( model is null ) continue;
+
+					float sx = fixture.AxisX.Length(), sy = fixture.AxisY.Length(), sz = fixture.AxisZ.Length();
+					if ( sx < 0.0001f || sy < 0.0001f || sz < 0.0001f ) continue;
+
+					var x = fixture.AxisX / sx;
+					var y = fixture.AxisY / sy;
+					var z = fixture.AxisZ / sz;
+					var turn = System.Numerics.Quaternion.CreateFromRotationMatrix( new System.Numerics.Matrix4x4(
+						x.X, x.Y, x.Z, 0f,
+						y.X, y.Y, y.Z, 0f,
+						z.X, z.Y, z.Z, 0f,
+						0f, 0f, 0f, 1f ) );
+
+					var go = new GameObject( fixed_, true, System.IO.Path.GetFileNameWithoutExtension( file ) );
+					go.LocalPosition = GameMount.ToScene( fixture.Position - origin );
+					go.LocalRotation = GameMount.ToSceneRotation( turn );
+					go.LocalScale = new Vector3( sy, sx, sz );
+					fixtures++;
+					if ( AddParts( go, file ) ) continue;
+					go.AddComponent<ModelRenderer>().Model = model;
+					go.AddComponent<ModelCollider>().Model = model;
+
+					if ( Host.BrokenParts( file ).Count > 0 )
+					{
+						var breakable = go.AddComponent<Items.Breakable>();
+						breakable.File = PakFile.Normalize( file );
+						breakable.Health = Math.Clamp( ( model.Bounds.Size * go.LocalScale ).Length * 0.6f, 20f, 160f );
+					}
+				}
+
+				var growth = new GameObject( root, true, "Plants" );
+				growth.AddComponent<DistanceCuller>();
+
+				// Plants are gathered into groups by where they stand and how far off they are worth drawing.
+				var groups = new Dictionary<(int, int, int), GameObject>();
+				GameObject Group( System.Numerics.Vector3 position, string file, Model model )
+				{
+					float tall = model.Bounds.Size.z;
+					bool cover = file.Contains( "/ground_plants/", StringComparison.OrdinalIgnoreCase );
+					int kind = cover ? 0 : tall < 150f && !file.Contains( "/rocks/", StringComparison.OrdinalIgnoreCase ) ? 1 : 2;
+					float cell = kind == 2 ? 96f : 48f;
+					var key = ((int)MathF.Floor( position.X / cell ), (int)MathF.Floor( position.Y / cell ), kind);
+					if ( groups.TryGetValue( key, out var found ) ) return found;
+
+					found = new GameObject( growth, true, kind == 0 ? "Ground cover" : kind == 1 ? "Bushes" : "Trees" );
+					found.Tags.Add( kind == 0 ? DistanceCuller.NearTag : kind == 1 ? DistanceCuller.MidTag : DistanceCuller.FarTag );
+					groups[key] = found;
+					return found;
+				}
+				foreach ( var plant in terrain.Plants )
+				{
+					if ( plant.Kind >= terrain.PlantModels.Count ) continue;
+
+					string file = terrain.PlantModels[plant.Kind];
+
+					// Grass and other small ground cover is by far the most numerous; it is only kept near the start.
+					if ( file.Contains( "/ground_plants/", StringComparison.OrdinalIgnoreCase ) && Flat( plant.Position - origin ) > Reach ) continue;
+					var model = Find( file );
+					if ( model is null ) continue;
+
+					var go = new GameObject( Group( plant.Position, file, model ), true, System.IO.Path.GetFileNameWithoutExtension( file ) );
+					go.LocalPosition = GameMount.ToScene( plant.Position - origin );
+					go.LocalRotation = Rotation.FromYaw( plant.Angle );
+					go.LocalScale = plant.Scale <= 0f ? 1f : plant.Scale;
+					go.AddComponent<ModelRenderer>().Model = model;
+
+					// Only what would stop a person gets something solid: trunks and rocks, not grass and leaves.
+					if ( file.Contains( "/trees/" ) || file.Contains( "/rocks/" ) )
+						go.AddComponent<ModelCollider>().Model = model;
+					plants++;
+				}
+			}
+
+			Log.Info( $"Crysis: level {_level}: {sectors} ground sectors, {fixtures} fixtures, {plants} plants and {count} of {placed.Count} placed objects" );
+		}
+
+		return builder.Create();
+	}
+
+	/// <summary>
+	/// Slabs a level's makers cut to block sound, sight or movement are stored like its building pieces,
+	/// but are given no material of their own and are never meant to be seen.
+	/// </summary>
+	bool IsHelper( string file )
+	{
+		if ( !file.StartsWith( "levels/" ) ) return false;
+
+		try
+		{
+			var data = Host.ReadFile( file );
+			if ( data is null ) return true;
+
+			string material = new CgfFile( data ).MaterialName ?? "";
+			return material.Length == 0 || material.Equals( "Default", StringComparison.OrdinalIgnoreCase );
+		}
+		catch ( Exception )
+		{
+			return true;
+		}
+	}
+
+	static float Flat( System.Numerics.Vector3 v ) => MathF.Sqrt( v.X * v.X + v.Y * v.Y );
+
+	/// <summary>
+	/// Where the level begins: its first spawn point that stands on the ground, or failing that the middle of its objects.
+	/// </summary>
+	static System.Numerics.Vector3 FindStart( XmlNode mission, List<Placed> placed, TerrainFile terrain )
+	{
+		if ( mission is not null )
+		{
+			System.Numerics.Vector3? fallback = null;
+			foreach ( var entity in mission.Descendants( "Entity" ) )
+			{
+				if ( entity.Get( "EntityClass" ) != "SpawnPoint" ) continue;
+
+				var position = Vector( entity.Get( "Pos" ), System.Numerics.Vector3.Zero );
+				fallback ??= position;
+
+				// Spawn points inside aircraft or cut scenes hang far above the terrain.
+				float? ground = terrain?.HeightAt( position.X, position.Y );
+				if ( ground is null || MathF.Abs( position.Z - ground.Value ) < 4f ) return position;
+			}
+
+			if ( fallback is not null ) return fallback.Value;
+		}
+
+		if ( placed.Count > 0 )
+		{
+			var sum = System.Numerics.Vector3.Zero;
+			foreach ( var item in placed ) sum += item.Position;
+			return sum / placed.Count;
+		}
+
+		float middle = ( terrain?.WorldSize ?? 0f ) * 0.5f;
+		return new System.Numerics.Vector3( middle, middle, 0f );
+	}
+
+	/// <summary>
+	/// Every object the level places that says which model it is, directly or through the game's library of object kinds.
+	/// </summary>
+	List<Placed> ReadObjects( XmlNode mission )
+	{
+		var libraries = new Dictionary<string, Dictionary<string, string>>( StringComparer.OrdinalIgnoreCase );
+		var found = new List<Placed>();
+
+		foreach ( var entity in mission.Descendants( "Entity" ) )
+		{
+			string model = entity.Get( "Geometry" ) ?? entity.Child( "Properties" )?.Get( "object_Model" );
+
+			if ( string.IsNullOrEmpty( model ) )
+			{
+				string kind = entity.Get( "Archetype" );
+				int dot = kind?.IndexOf( '.' ) ?? -1;
+				if ( dot > 0 )
+				{
+					string library = kind[..dot];
+					if ( !libraries.TryGetValue( library, out var kinds ) )
+						libraries[library] = kinds = ReadLibrary( library );
+					kinds.TryGetValue( kind[( dot + 1 )..], out model );
+				}
+			}
+
+			if ( string.IsNullOrEmpty( model ) || !Host.FileExists( model ) ) continue;
+			if ( !model.EndsWith( ".cgf", StringComparison.OrdinalIgnoreCase ) && !model.EndsWith( ".cga", StringComparison.OrdinalIgnoreCase ) ) continue;
+
+			var item = new Placed
+			{
+				Name = entity.Get( "Name", "Object" ),
+				Model = model,
+				Position = Vector( entity.Get( "Pos" ), System.Numerics.Vector3.Zero ),
+				Scale = Vector( entity.Get( "Scale" ), System.Numerics.Vector3.One ),
+				Loose = entity.Get( "EntityClass" ) is "RigidBodyEx" or "PressurizedObject" or "BasicEntity" or "DestroyableObject",
+			};
+
+			// Rotations are written with the scalar part first.
+			var q = Numbers( entity.Get( "Rotate" ) );
+			if ( q.Length == 4 ) item.Rotation = new System.Numerics.Quaternion( q[1], q[2], q[3], q[0] );
+
+			found.Add( item );
+		}
+
+		return found;
+	}
+
+	Dictionary<string, string> ReadLibrary( string library )
+	{
+		var kinds = new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase );
+		try
+		{
+			var data = Host.ReadFile( $"libs/entityarchetypes/{library.ToLowerInvariant()}.xml" );
+			var root = data is null ? null : XmlNode.Parse( data );
+			if ( root is null ) return kinds;
+
+			foreach ( var kind in root.Descendants( "EntityPrototype" ) )
+			{
+				string model = kind.Child( "Properties" )?.Get( "object_Model" );
+				string name = kind.Get( "Name" );
+				if ( !string.IsNullOrEmpty( model ) && !string.IsNullOrEmpty( name ) ) kinds[name] = model;
+			}
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't read the {library} object kinds: {e.Message}" );
+		}
+
+		return kinds;
+	}
+
+	/// <summary>
+	/// The level keeps the colour of its ground as a grid of square pictures, each covering an equal part of the
+	/// terrain. The ground is built to match: one model for each picture's square, wearing that picture, with the
+	/// same triangles to walk on. Squares wholly under the sea are left out.
+	/// </summary>
+	List<Model> BuildGround( TerrainFile terrain, System.Numerics.Vector3 origin, out int sectors )
+	{
+		sectors = 0;
+		var models = new List<Model>();
+
+		var entries = new Dictionary<(int, int), PakFile.Entry>();
+		int across = 0;
+		PakFile pictures = null;
+		try
+		{
+			pictures = Host.OpenLevel( _level, "terraintexture.pak" );
+			if ( pictures is not null )
+			{
+				foreach ( var entry in pictures.Entries )
+				{
+					// Named tile<row>_<column>.raw
+					string name = entry.Name;
+					if ( !name.StartsWith( "tile" ) || !name.EndsWith( ".raw" ) ) continue;
+					var parts = name[4..^4].Split( '_' );
+					if ( parts.Length != 2 || !int.TryParse( parts[0], out int a ) || !int.TryParse( parts[1], out int b ) ) continue;
+					entries[(a, b)] = entry;
+					across = Math.Max( across, Math.Max( a, b ) + 1 );
+				}
+			}
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't open the ground colour of {_level}: {e.Message}" );
+		}
+
+		if ( across == 0 ) across = 8;
+		float square = terrain.WorldSize / across;
+
+		// Sectors grouped by the square they lie in. The pictures are laid out with the two ground directions
+		// swapped: the first number of a picture's name counts along y.
+		var groups = new Dictionary<(int Row, int Column), List<TerrainFile.Sector>>();
+		foreach ( var sector in terrain.Sectors )
+		{
+			float highest = float.MinValue;
+			foreach ( float h in sector.Heights ) highest = MathF.Max( highest, h );
+			var key = ((int)( ( sector.Y + 1f ) / square ), (int)( ( sector.X + 1f ) / square ));
+			if ( !groups.TryGetValue( key, out var list ) ) groups[key] = list = new List<TerrainFile.Sector>();
+			list.Add( sector );
+		}
+
+		// Earth and plants are redder than they are blue; pictures that say otherwise have their channels the other way round.
+		bool? swap = null;
+		float gain = 1f;
+
+		try
+		{
+			foreach ( var (key, list) in groups )
+			{
+				Texture cover = null;
+				if ( entries.TryGetValue( key, out var picture ) )
+				{
+					try
+					{
+						var data = picture.Read();
+						int n = (int)Math.Round( Math.Sqrt( ( data.Length - 8 ) / 3 ) );
+						if ( n > 0 && 8 + n * n * 3 <= data.Length )
+						{
+							if ( swap is null && n >= 512 )
+							{
+								// Only where the picture is green is it surely land: sea would tip the count the wrong way.
+								long red = 0, blue = 0, green = 0;
+								for ( int i = 8; i + 2 < data.Length; i += 3 * 97 )
+								{
+									if ( data[i + 1] <= data[i] || data[i + 1] <= data[i + 2] ) continue;
+									red += data[i];
+									blue += data[i + 2];
+									green++;
+								}
+
+								if ( green > 500 ) swap = blue > red;
+
+								// The pictures are kept dark, to be brightened by the grain laid over them in the game.
+								long light = 0, samples = 0;
+								for ( int i = 8; i + 2 < data.Length; i += 3 * 97 ) { light += data[i] + data[i + 1] + data[i + 2]; samples += 3; }
+								float mean = samples == 0 ? 90f : light / (float)samples;
+								gain = Math.Clamp( 52f / MathF.Max( mean, 1f ), 1f, 2.6f );
+							}
+
+							bool flip = swap ?? false;
+							var pixels = new byte[n * n * 4];
+							for ( int i = 0, o = 8; i < pixels.Length; i += 4, o += 3 )
+							{
+								pixels[i] = (byte)MathF.Min( 255f, data[flip ? o + 2 : o] * gain );
+								pixels[i + 1] = (byte)MathF.Min( 255f, data[o + 1] * gain );
+								pixels[i + 2] = (byte)MathF.Min( 255f, data[flip ? o : o + 2] * gain );
+								pixels[i + 3] = 255;
+							}
+
+							lock ( Host.CreateLock )
+							{
+								cover = Texture.Create( n, n, ImageFormat.RGBA8888 )
+									.WithName( Host.AssetPath( $"levels/{_level.ToLowerInvariant()}_cover_{key.Row}_{key.Column}" ) )
+									.WithData( pixels )
+									.WithMips()
+									.Finish();
+							}
+						}
+					}
+					catch ( Exception e )
+					{
+						Log.Warning( $"Crysis: couldn't read ground picture {key.Row}_{key.Column} of {_level}: {e.Message}" );
+					}
+				}
+
+				var vertices = new List<Vertex>();
+				var indices = new List<int>();
+				var solid = new List<Vector3>();
+				var bounds = new BBox();
+				bool any = false;
+				float squareX = key.Column * square, squareY = key.Row * square;
+
+				foreach ( var sector in list )
+				{
+					int n = sector.Samples;
+					float step = terrain.SectorSize / ( n - 1 );
+					int first = vertices.Count;
+
+					for ( int ix = 0; ix < n; ix++ )
+					{
+						for ( int iy = 0; iy < n; iy++ )
+						{
+							float x = sector.X + ix * step, y = sector.Y + iy * step;
+							float height = sector.Heights[ix * n + iy];
+
+							// The slope from the neighbouring samples gives the direction the ground faces.
+							float left = sector.Heights[Math.Max( ix - 1, 0 ) * n + iy], right = sector.Heights[Math.Min( ix + 1, n - 1 ) * n + iy];
+							float back = sector.Heights[ix * n + Math.Max( iy - 1, 0 )], front = sector.Heights[ix * n + Math.Min( iy + 1, n - 1 )];
+							var normal = System.Numerics.Vector3.Normalize( new System.Numerics.Vector3( ( left - right ) / ( 2f * step ), ( back - front ) / ( 2f * step ), 1f ) );
+
+							var position = GameMount.ToScene( new System.Numerics.Vector3( x, y, height ) - origin );
+							var facing = GameMount.ToSceneDirection( normal );
+							var along = GameMount.ToSceneDirection( System.Numerics.Vector3.Normalize( new System.Numerics.Vector3( 1f, 0f, ( right - left ) / ( 2f * step ) ) ) );
+
+							// Inside a picture the directions are swapped too: across is y, down is x.
+							var uv = new Vector2( Math.Clamp( ( y - squareY ) / square, 0f, 1f ), Math.Clamp( ( x - squareX ) / square, 0f, 1f ) );
+							vertices.Add( new Vertex( position, facing, new Vector4( along, 1f ), uv ) );
+							solid.Add( position );
+
+							if ( !any ) { bounds = new BBox( position, position ); any = true; }
+							else bounds = bounds.AddPoint( position );
+						}
+					}
+
+					for ( int ix = 0; ix < n - 1; ix++ )
+					{
+						for ( int iy = 0; iy < n - 1; iy++ )
+						{
+							int a = ix * n + iy, b = ( ix + 1 ) * n + iy, c = ix * n + iy + 1, d = ( ix + 1 ) * n + iy + 1;
+							indices.Add( first + a ); indices.Add( first + b ); indices.Add( first + c );
+							indices.Add( first + b ); indices.Add( first + d ); indices.Add( first + c );
+						}
+					}
+
+					sectors++;
+				}
+
+				if ( !any ) continue;
+
+				string name = $"levels/{_level.ToLowerInvariant()}_ground_{key.Row}_{key.Column}";
+				var material = Host.CreateColorMaterial( name, cover );
+				lock ( Host.CreateLock )
+				{
+					var builder = Model.Builder.WithName( Host.AssetPath( name + ".vmdl" ) );
+					var mesh = new Mesh( material );
+					mesh.CreateVertexBuffer<Vertex>( vertices.Count, vertices );
+					mesh.CreateIndexBuffer( indices.Count, indices );
+					mesh.Bounds = bounds;
+					builder.AddMesh( mesh );
+					builder.AddCollisionMesh( solid, indices );
+					models.Add( builder.Create() );
+				}
+			}
+		}
+		finally
+		{
+			pictures?.Dispose();
+		}
+
+		return models;
+	}
+
+	/// <summary>
+	/// Something the game builds from jointed parts is put together from those parts, each able to come loose.
+	/// Returns false for anything made in one piece.
+	/// </summary>
+	bool AddParts( GameObject holder, string file )
+	{
+		string name = PakFile.Normalize( file );
+		if ( name.StartsWith( "%level%/" ) ) return false;
+
+		var parts = Host.StructureParts( name );
+		if ( parts.Count == 0 ) return false;
+
+		int made = 0;
+		foreach ( var part in parts )
+		{
+			var model = Host.LoadPart( name, part );
+			if ( model is null || !model.IsValid() || model.IsError ) continue;
+
+			var piece = new GameObject( holder, true, part );
+			piece.AddComponent<ModelRenderer>().Model = model;
+			piece.AddComponent<ModelCollider>().Model = model;
+
+			// Posts and frames take more than sheets and boards.
+			float size = ( model.Bounds.Size * holder.LocalScale ).Length;
+			bool frame = part.Contains( "pillar", StringComparison.OrdinalIgnoreCase ) || part.Contains( "pole", StringComparison.OrdinalIgnoreCase ) || part.Contains( "base", StringComparison.OrdinalIgnoreCase );
+			piece.AddComponent<Items.StructurePart>().Health = Math.Clamp( size * ( frame ? 1.2f : 0.35f ), 12f, 400f );
+			made++;
+		}
+
+		return made > 0;
+	}
+
+	/// <summary>
+	/// The sea at the level's water height: this engine's own water to look at, and a volume under it that
+	/// things float and people swim in. The level's own recording of the shore plays near it.
+	/// </summary>
+	void AddSea( GameObject root, TerrainFile terrain, System.Numerics.Vector3 origin )
+	{
+		float middle = terrain.WorldSize * 0.5f;
+		float reach = terrain.WorldSize * GameMount.Scale * 1.5f;
+
+		var sea = new GameObject( root, true, "Sea" );
+		sea.LocalPosition = GameMount.ToScene( new System.Numerics.Vector3( middle, middle, terrain.WaterLevel ) - origin );
+
+		var material = Material.Load( "materials/water/water_clear.vmat" );
+		if ( material.IsValid() && !material.IsError )
+		{
+			var surface = sea.AddComponent<WaterBody>();
+			surface.Material = material;
+			surface.Size = new Vector2( reach * 2f, reach * 2f );
+			surface.Depth = 2000f;
+			surface.Underwater = true;
+
+			// As open sea it is drawn in rings around the viewer; as one sheet the size of the level it costs most of the frame.
+			surface.Ocean = true;
+
+			// Its rippling light is thrown on everything inside its bounds, dry land included, so it stays off.
+			surface.Effects = false;
+		}
+		else
+		{
+			var plain = BuildSea( terrain, origin );
+			if ( plain is not null ) new GameObject( root, true, "Sea surface" ).AddComponent<ModelRenderer>().Model = plain;
+		}
+
+		string shore = $"sounds/l_{_level.ToLowerInvariant()}/l_{_level.ToLowerInvariant()}/ambience_ocean_with_small_wav";
+		foreach ( var candidate in new[] { shore, "sounds/l_island/l_island/ambience_ocean_with_small_wav", "sounds/l_harbour/l_harbour/ambience_ocean_with_small_wav" } )
+		{
+			var bank = Host.FindBank( candidate[..candidate.LastIndexOf( (char)47 )] );
+			if ( bank is null ) continue;
+			sea.AddComponent<SeaSound>().Shore = Host.AssetPath( candidate + ".vsnd" );
+			break;
+		}
+	}
+
+	/// <summary>The sea: one flat sheet at the level's water height, reaching well past the terrain.</summary>
+	Model BuildSea( TerrainFile terrain, System.Numerics.Vector3 origin )
+	{
+		float edge = terrain.WorldSize * 0.5f, middle = terrain.WorldSize * 0.5f;
+		var corners = new[] { (-1f, -1f), (1f, -1f), (-1f, 1f), (1f, 1f) };
+		var vertices = new List<Vertex>();
+		var bounds = new BBox();
+
+		for ( int i = 0; i < 4; i++ )
+		{
+			var position = GameMount.ToScene( new System.Numerics.Vector3( middle + corners[i].Item1 * edge * 3f, middle + corners[i].Item2 * edge * 3f, terrain.WaterLevel ) - origin );
+			vertices.Add( new Vertex( position, Vector3.Up, new Vector4( 1f, 0f, 0f, 1f ), new Vector2( i % 2, i / 2 ) ) );
+			bounds = i == 0 ? new BBox( position, position ) : bounds.AddPoint( position );
+		}
+
+		// Clear enough near the shore to see the bottom, with the colour of shallow tropical water.
+		var material = Host.CreateTintMaterial( $"levels/{_level.ToLowerInvariant()}_sea", new Color( 0.10f, 0.42f, 0.50f ), 0.72f );
+		lock ( Host.CreateLock )
+		{
+			var builder = Model.Builder.WithName( Host.AssetPath( $"levels/{_level.ToLowerInvariant()}_sea.vmdl" ) );
+			var mesh = new Mesh( material );
+			mesh.CreateVertexBuffer<Vertex>( vertices.Count, vertices );
+			mesh.CreateIndexBuffer( 12, new List<int> { 0, 1, 2, 1, 3, 2, 0, 2, 1, 1, 2, 3 } );
+			mesh.Bounds = bounds;
+			builder.AddMesh( mesh );
+			return builder.Create();
+		}
+	}
+
+	static System.Numerics.Vector3 Vector( string text, System.Numerics.Vector3 fallback )
+	{
+		var n = Numbers( text );
+		return n.Length == 3 ? new System.Numerics.Vector3( n[0], n[1], n[2] ) : fallback;
+	}
+
+	static float[] Numbers( string text )
+	{
+		if ( string.IsNullOrWhiteSpace( text ) ) return Array.Empty<float>();
+
+		var parts = text.Split( ',' );
+		var values = new float[parts.Length];
+		for ( int i = 0; i < parts.Length; i++ )
+			if ( !float.TryParse( parts[i], NumberStyles.Float, CultureInfo.InvariantCulture, out values[i] ) ) return Array.Empty<float>();
+		return values;
+	}
+}

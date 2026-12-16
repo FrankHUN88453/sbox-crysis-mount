@@ -1,0 +1,734 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using CrysisMount.Formats;
+using Sandbox;
+using Sandbox.Mounting;
+
+namespace CrysisMount;
+
+/// <summary>
+/// Mounts an installed copy of Crysis Remastered: its models, textures and sounds are read straight
+/// out of the game's own pak files, nothing is shipped with the mount.
+/// </summary>
+public sealed class GameMount : BaseGameMount
+{
+	public const long AppId = 1715130;
+
+	/// <summary>
+	/// CryEngine works in metres, the scene in inches.
+	/// </summary>
+	public const float Scale = 39.37f;
+
+	public override string Ident => "crysis";
+	public override string Title => "Crysis Remastered";
+	public override long? SteamAppId => AppId;
+
+	[ConVar( "crysis_texture_size", Help = "Largest texture size the Crysis mount loads, in pixels." )]
+	public static int TextureSize { get; set; } = 1024;
+
+	BaseFileSystem _fileSystem;
+	readonly List<PakFile> _paks = new();
+	readonly Dictionary<string, PakFile.Entry> _files = new( StringComparer.Ordinal );
+	readonly ConcurrentDictionary<string, Texture> _textures = new();
+	readonly ConcurrentDictionary<string, Material> _materials = new();
+	readonly ConcurrentDictionary<string, XmlNode> _materialFiles = new();
+	readonly ConcurrentDictionary<string, SoundBank> _banks = new();
+	readonly object _createLock = new();
+	Material _fallback;
+
+	public static GameMount Current { get; private set; }
+
+	/// <summary>
+	/// A sample bank's header, read once.
+	/// </summary>
+	public sealed class SoundBank
+	{
+		public PakFile.Entry Entry;
+		public FsbFile File;
+		public string Folder;
+	}
+
+	protected override void Initialize( InitializeContext context )
+	{
+		if ( !context.IsAppInstalled( AppId ) ) return;
+
+		_fileSystem = context.GetFileSystem( AppId );
+		IsInstalled = _fileSystem is not null && _fileSystem.FileExists( "/Game/objects.pak" );
+	}
+
+	protected override Task Mount( MountContext context )
+	{
+		if ( _fileSystem is null ) return Task.CompletedTask;
+
+		Current = this;
+
+		foreach ( var name in new[] { "objects", "objectsch", "objectslb", "objectslba1", "objectslba2", "objectsw", "textures", "texturestr1", "texturestr2", "gamedata", "scripts", "sounds", "music", "animations" } )
+		{
+			string path = $"/Game/{name}.pak";
+			if ( !_fileSystem.FileExists( path ) ) continue;
+
+			try
+			{
+				var pak = new PakFile( name, _fileSystem.OpenRead( path, FileMode.Open ) );
+				_paks.Add( pak );
+				foreach ( var entry in pak.Entries ) _files[entry.Name] = entry;
+			}
+			catch ( Exception e )
+			{
+				context.AddError( $"Couldn't open {path}: {e.Message}" );
+			}
+		}
+
+		if ( _files.Count == 0 ) return Task.CompletedTask;
+
+		// Each level brings a few models of its own, the pieces its buildings were cut from.
+		try
+		{
+			foreach ( var level in LevelNames().ToList() )
+			{
+				var pak = OpenLevel( level );
+				_paks.Add( pak );
+				foreach ( var entry in pak.Entries )
+					if ( entry.Name.StartsWith( "brush/" ) && entry.Name.EndsWith( ".cgf" ) )
+						_files[$"levels/{level.ToLowerInvariant()}/{entry.Name}"] = entry;
+			}
+		}
+		catch ( Exception e )
+		{
+			context.AddError( $"Couldn't open the levels: {e.Message}" );
+		}
+
+		var used = new HashSet<string>( StringComparer.Ordinal );
+		int models = 0, textures = 0, sounds = 0;
+
+		foreach ( var (listed, entry) in _files )
+		{
+			// A level's own files are listed under the level's folder, not under the name its archive gives them.
+			string name = listed;
+
+			if ( name.EndsWith( ".cgf" ) || name.EndsWith( ".cga" ) || name.EndsWith( ".chr" ) )
+			{
+				// Lower detail copies of a model would only clutter the list.
+				if ( IsLod( name ) ) continue;
+
+				string path = ModelPath( name );
+				if ( !used.Add( path ) ) continue;
+				context.Add( ResourceType.Model, path, new ModelLoader( name ) );
+				models++;
+			}
+			else if ( name.EndsWith( ".dds" ) || name.EndsWith( ".dds.0" ) )
+			{
+				string dds = name.EndsWith( ".0" ) ? name[..^2] : name;
+				string path = dds[..^4] + ".vtex";
+				if ( !used.Add( path ) ) continue;
+				context.Add( ResourceType.Texture, path, new TextureLoader( dds ) );
+				textures++;
+			}
+			else if ( name.EndsWith( ".ogg" ) )
+			{
+				string path = name[..^4] + ".vsnd";
+				if ( !used.Add( path ) ) continue;
+				context.Add( ResourceType.Sound, path, new MusicLoader( name ) );
+				sounds++;
+			}
+			else if ( name.EndsWith( ".fsb" ) )
+			{
+				sounds += AddBank( context, entry, used );
+			}
+		}
+
+		int weapons = Weapons.WeaponPrefab.AddAll( this, context );
+		Suit.SuitPrefab.Add( context );
+		int supplies = Items.SupplyPrefab.AddAll( this, context );
+		int levels = Levels.LevelPrefab.AddAll( this, context );
+
+		Log.Info( $"Crysis: {models} models, {textures} textures, {sounds} sounds, {weapons} weapons, {supplies} supplies, {levels} levels" );
+		IsMounted = true;
+		return Task.CompletedTask;
+	}
+
+	int AddBank( MountContext context, PakFile.Entry entry, HashSet<string> used )
+	{
+		try
+		{
+			var first = entry.ReadRange( 0, 24 );
+			int headerLength = FsbFile.HeaderLength( first );
+			if ( headerLength <= 0 ) return 0;
+
+			var file = FsbFile.Read( entry.ReadRange( 0, headerLength ) );
+			if ( file is null ) return 0;
+
+			string folder = entry.Name[..^4];
+			var bank = new SoundBank { Entry = entry, File = file, Folder = folder };
+			_banks[folder] = bank;
+
+			int added = 0;
+			foreach ( var sample in file.Samples )
+			{
+				if ( sample.Codec == FsbFile.Codec.Unknown ) continue;
+				string path = $"{folder}/{PakFile.Normalize( sample.Name )}.vsnd";
+				if ( !used.Add( path ) ) continue;
+				context.Add( ResourceType.Sound, path, new SoundLoader( bank, sample ) );
+				added++;
+			}
+
+			return added;
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't read sample bank {entry.Name}: {e.Message}" );
+			return 0;
+		}
+	}
+
+	protected override void Shutdown()
+	{
+		foreach ( var pak in _paks ) pak.Dispose();
+		_paks.Clear();
+		_files.Clear();
+		_textures.Clear();
+		_materials.Clear();
+		_materialFiles.Clear();
+		_banks.Clear();
+		_fallback = null;
+		_flatNormal = _rough = _black = null;
+		if ( Current == this ) Current = null;
+	}
+
+	static bool IsLod( string name )
+	{
+		int at = name.LastIndexOf( "_lod", StringComparison.Ordinal );
+		return at > 0 && at + 5 < name.Length && char.IsDigit( name[at + 4] ) && name[at + 5] == '.';
+	}
+
+	/// <summary>
+	/// The mount relative path a game model is listed at.
+	/// </summary>
+	public static string ModelPath( string gameFile )
+	{
+		gameFile = PakFile.Normalize( gameFile );
+		// A few objects exist as both a static and a character file, so keep the kind in the name for those.
+		return gameFile.EndsWith( ".cgf" ) ? gameFile[..^4] + ".vmdl" : gameFile + ".vmdl";
+	}
+
+	public string AssetPath( string relative ) => $"mount://{Ident}/{relative}";
+
+	public bool FileExists( string name ) => _files.ContainsKey( PakFile.Normalize( name ) );
+
+	public byte[] ReadFile( string name )
+	{
+		return _files.TryGetValue( PakFile.Normalize( name ), out var entry ) ? entry.Read() : null;
+	}
+
+	public IEnumerable<string> FilesIn( string folder, string extension )
+	{
+		folder = PakFile.Normalize( folder ).TrimEnd( '/' ) + "/";
+		foreach ( var name in _files.Keys )
+		{
+			if ( !name.StartsWith( folder, StringComparison.Ordinal ) || !name.EndsWith( extension, StringComparison.Ordinal ) ) continue;
+			if ( name.IndexOf( '/', folder.Length ) >= 0 ) continue;
+			yield return name;
+		}
+	}
+
+	public SoundBank FindBank( string folder ) => _banks.TryGetValue( PakFile.Normalize( folder ), out var bank ) ? bank : null;
+
+	/// <summary>
+	/// Load one of the game's textures. <paramref name="dds"/> is the game path ending in .dds.
+	/// Returns null when the file isn't there or isn't a format this mount decodes.
+	/// </summary>
+	public Texture LoadTexture( string dds, bool normalMap )
+	{
+		dds = PakFile.Normalize( dds );
+		string key = normalMap ? dds + "#n" : dds;
+		if ( _textures.TryGetValue( key, out var cached ) ) return cached;
+
+		Texture texture = null;
+		try
+		{
+			texture = DecodeTexture( dds, normalMap, key );
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't decode {dds}: {e.Message}" );
+		}
+
+		_textures[key] = texture;
+		return texture;
+	}
+
+	Texture DecodeTexture( string dds, bool normalMap, string name )
+	{
+		var rgba = DecodePixels( dds, normalMap, out int width, out int height );
+		if ( rgba is null ) return null;
+
+		lock ( _createLock )
+		{
+			return Texture.Create( width, height, ImageFormat.RGBA8888 )
+				.WithName( AssetPath( name ) )
+				.WithData( rgba )
+				.WithMips()
+				.Finish();
+		}
+	}
+
+	readonly ConcurrentDictionary<string, Texture[]> _tiles = new();
+
+	/// <summary>
+	/// One of the game's sprite sheets cut into its tiles, row by row. <paramref name="reference"/> is the
+	/// image as an effect or material names it. Null when it can't be read.
+	/// </summary>
+	public Texture[] LoadTiles( string reference, int across, int down )
+	{
+		string dds = ResolveTexture( reference );
+		if ( dds is null ) return null;
+
+		across = Math.Clamp( across, 1, 16 );
+		down = Math.Clamp( down, 1, 16 );
+		string key = $"{dds}#{across}x{down}";
+		if ( _tiles.TryGetValue( key, out var cached ) ) return cached;
+
+		Texture[] tiles = null;
+		try
+		{
+			var rgba = DecodePixels( dds, false, out int width, out int height );
+			int tileWidth = width / across, tileHeight = height / down;
+			if ( rgba is not null && tileWidth > 0 && tileHeight > 0 )
+			{
+				tiles = new Texture[across * down];
+				for ( int i = 0; i < tiles.Length; i++ )
+				{
+					int left = i % across * tileWidth, top = i / across * tileHeight;
+					var pixels = new byte[tileWidth * tileHeight * 4];
+					for ( int y = 0; y < tileHeight; y++ )
+						Buffer.BlockCopy( rgba, ( ( top + y ) * width + left ) * 4, pixels, y * tileWidth * 4, tileWidth * 4 );
+
+					lock ( _createLock )
+					{
+						tiles[i] = Texture.Create( tileWidth, tileHeight, ImageFormat.RGBA8888 )
+							.WithName( AssetPath( $"{key}/{i}" ) )
+							.WithData( pixels )
+							.WithMips()
+							.Finish();
+					}
+				}
+			}
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't cut {dds} into tiles: {e.Message}" );
+		}
+
+		_tiles[key] = tiles;
+		return tiles;
+	}
+
+	readonly ConcurrentDictionary<string, Effects.EffectLibrary> _effects = new();
+
+	/// <summary>
+	/// One of the game's particle effects by the name its scripts use, such as "library.group.effect".
+	/// </summary>
+	public Effects.EffectLayer FindEffect( string name )
+	{
+		if ( string.IsNullOrWhiteSpace( name ) ) return null;
+
+		int dot = name.IndexOf( '.' );
+		if ( dot <= 0 ) return null;
+
+		var library = _effects.GetOrAdd( name[..dot].ToLowerInvariant(), key =>
+		{
+			try
+			{
+				var data = ReadFile( $"libs/particles/{key}.xml" );
+				return data is null ? null : new Effects.EffectLibrary( XmlNode.Parse( data ) );
+			}
+			catch ( Exception e )
+			{
+				Log.Warning( $"Crysis: couldn't read the {key} effects: {e.Message}" );
+				return null;
+			}
+		} );
+
+		return library?.Find( name[( dot + 1 )..] );
+	}
+
+	byte[] DecodePixels( string dds, bool normalMap, out int width, out int height )
+	{
+		width = height = 0;
+		byte[] header;
+		int split = 0;
+		if ( _files.TryGetValue( dds + ".0", out var first ) )
+		{
+			header = first.Read();
+			while ( _files.ContainsKey( $"{dds}.{split + 1}" ) ) split++;
+		}
+		else if ( _files.TryGetValue( dds, out var whole ) )
+		{
+			header = whole.Read();
+		}
+		else
+		{
+			return null;
+		}
+
+		var image = DdsFile.ReadHeader( header );
+		if ( image is null || image.IsCube || image.Format == DdsFile.Layout.Unknown ) return null;
+
+		int mip = image.PickMip( Math.Clamp( TextureSize, 64, 8192 ) );
+		var data = image.ReadMip( mip, split, i => _files.TryGetValue( $"{dds}.{i}", out var part ) ? part.Read() : null, out int offset );
+		if ( data is null ) return null;
+
+		width = image.MipWidth( mip );
+		height = image.MipHeight( mip );
+		return image.Decode( data, offset, mip, normalMap );
+	}
+
+	/// <summary>
+	/// Resolve a texture reference from a material file, which names the source image rather than the shipped one.
+	/// </summary>
+	string ResolveTexture( string reference )
+	{
+		if ( string.IsNullOrWhiteSpace( reference ) ) return null;
+		string name = PakFile.Normalize( reference );
+		int dot = name.LastIndexOf( '.' );
+		if ( dot > name.LastIndexOf( '/' ) ) name = name[..dot];
+		name += ".dds";
+		return _files.ContainsKey( name ) || _files.ContainsKey( name + ".0" ) ? name : null;
+	}
+
+	XmlNode MaterialFile( string mtl )
+	{
+		return _materialFiles.GetOrAdd( mtl, path =>
+		{
+			var data = ReadFile( path );
+			return data is null ? null : XmlNode.Parse( data );
+		} );
+	}
+
+	/// <summary>
+	/// The material a model's subset draws with, or null when that sub material is one the game never draws.
+	/// </summary>
+	public Material LoadMaterial( string modelFile, string materialName, int subMaterial )
+	{
+		string mtl = FindMaterialFile( modelFile, materialName );
+		if ( mtl is null ) return Fallback;
+
+		string key = $"{mtl}#{subMaterial}";
+		if ( _materials.TryGetValue( key, out var cached ) ) return cached;
+
+		Material material = Fallback;
+		try
+		{
+			var root = MaterialFile( mtl );
+			var node = root;
+			var subs = root?.Child( "SubMaterials" );
+			if ( subs is not null && subs.Children.Count > 0 )
+				node = subs.Children[Math.Clamp( subMaterial, 0, subs.Children.Count - 1 )];
+
+			if ( node is not null ) material = CreateMaterial( node, key );
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't build material {key}: {e.Message}" );
+		}
+
+		_materials[key] = material;
+		return material;
+	}
+
+	/// <summary>The levels the installed game has, by folder name.</summary>
+	public IEnumerable<string> LevelNames()
+	{
+		if ( _fileSystem is null ) yield break;
+
+		foreach ( var folder in _fileSystem.FindDirectory( "/Game/Levels" ) )
+		{
+			if ( _fileSystem.FileExists( $"/Game/Levels/{folder}/level.pak" ) ) yield return folder;
+		}
+	}
+
+	/// <summary>Open a level's own archive. The caller closes it.</summary>
+	public PakFile OpenLevel( string level, string archive = "level.pak" )
+	{
+		string path = $"/Game/Levels/{level}/{archive}";
+		return _fileSystem.FileExists( path ) ? new PakFile( level, _fileSystem.OpenRead( path, FileMode.Open ) ) : null;
+	}
+
+	readonly ConcurrentDictionary<string, List<string>> _brokenParts = new();
+	readonly ConcurrentDictionary<string, Model> _partModels = new();
+
+	/// <summary>The parts of a model file that make up its broken state: what remains and the pieces. Empty for most.</summary>
+	public List<string> BrokenParts( string file )
+	{
+		return _brokenParts.GetOrAdd( PakFile.Normalize( file ), name =>
+		{
+			var found = new List<string>();
+			try
+			{
+				var data = ReadFile( name );
+				if ( data is null ) return found;
+
+				var cgf = new CgfFile( data );
+				if ( cgf.Parts.All( x => ModelLoader.IsBrokenPart( x.NodeName ) ) ) return found;
+				foreach ( var part in cgf.Parts )
+					if ( ModelLoader.IsBrokenPart( part.NodeName ) && !found.Contains( part.NodeName )
+						&& !part.NodeName.Contains( "occlu", StringComparison.OrdinalIgnoreCase ) && !part.NodeName.Contains( "proxy", StringComparison.OrdinalIgnoreCase ) ) found.Add( part.NodeName );
+			}
+			catch ( Exception )
+			{
+			}
+
+			return found;
+		} );
+	}
+
+	/// <summary>One named part of a model file as a model of its own.</summary>
+	public Model LoadPart( string file, string part )
+	{
+		file = PakFile.Normalize( file );
+		return _partModels.GetOrAdd( $"{file}#{part}", key =>
+		{
+			try
+			{
+				return ModelLoader.Build( this, file, AssetPath( $"{file}_{part.TrimStart( (char)36 )}.vmdl" ), x => x == part );
+			}
+			catch ( Exception e )
+			{
+				Log.Warning( $"Crysis: couldn't build {key}: {e.Message}" );
+				return null;
+			}
+		} );
+	}
+
+	readonly ConcurrentDictionary<string, List<string>> _structureParts = new();
+
+	/// <summary>
+	/// The parts of a model file the game holds together with joints, so that they can come apart one by one:
+	/// the walls and roof sheets of a hut, the boards of a fence. Empty for anything made in one piece.
+	/// </summary>
+	public List<string> StructureParts( string file )
+	{
+		return _structureParts.GetOrAdd( PakFile.Normalize( file ), name =>
+		{
+			var found = new List<string>();
+			try
+			{
+				var data = ReadFile( name );
+				if ( data is null ) return found;
+
+				var cgf = new CgfFile( data );
+				if ( !cgf.Helpers.Any( x => x.Name is not null && x.Name.StartsWith( "$joint", StringComparison.OrdinalIgnoreCase ) ) ) return found;
+
+				foreach ( var part in cgf.Parts )
+					if ( !ModelLoader.IsBrokenPart( part.NodeName ) && !string.IsNullOrEmpty( part.NodeName ) && !found.Contains( part.NodeName ) ) found.Add( part.NodeName );
+				if ( found.Count < 3 ) found.Clear();
+			}
+			catch ( Exception )
+			{
+				found.Clear();
+			}
+
+			return found;
+		} );
+	}
+
+	/// <summary>A see-through material of one colour, for water.</summary>
+	public Material CreateTintMaterial( string name, Color tint, float opacity )
+	{
+		lock ( _createLock )
+		{
+			var material = Material.Create( AssetPath( "materials/" + name ), "shaders/complex.shader" );
+			material.SetFeature( "F_TRANSLUCENT", 1 );
+			material.Set( "Color", Texture.White );
+			SetSurfaceDefaults( material, null );
+			_black ??= Solid( AssetPath( "materials/black" ), 0, 0, 0 );
+			material.Set( "Roughness", _black );
+			material.Set( "g_vColorTint", tint );
+			material.Set( "g_flOpacityScale", opacity );
+			return material;
+		}
+	}
+
+	/// <summary>A plainly lit material showing one image, for ground whose colour comes as a single picture.</summary>
+	public Material CreateColorMaterial( string name, Texture color )
+	{
+		lock ( _createLock )
+		{
+			var material = Material.Create( AssetPath( "materials/" + name ), "shaders/complex.shader" );
+			material.Set( "Color", color ?? Texture.White );
+			SetSurfaceDefaults( material, null );
+			return material;
+		}
+	}
+
+	string FindMaterialFile( string modelFile, string materialName )
+	{
+		modelFile = PakFile.Normalize( modelFile );
+		string folder = modelFile[..(modelFile.LastIndexOf( '/' ) + 1)];
+
+		if ( !string.IsNullOrEmpty( materialName ) )
+		{
+			string name = PakFile.Normalize( materialName );
+			if ( name.EndsWith( ".mtl" ) ) name = name[..^4];
+
+			if ( name.Contains( '/' ) && _files.ContainsKey( name + ".mtl" ) ) return name + ".mtl";
+			string leaf = name[(name.LastIndexOf( '/' ) + 1)..];
+			if ( _files.ContainsKey( folder + leaf + ".mtl" ) ) return folder + leaf + ".mtl";
+		}
+
+		int dot = modelFile.LastIndexOf( '.' );
+		string beside = modelFile[..dot] + ".mtl";
+		return _files.ContainsKey( beside ) ? beside : null;
+	}
+
+	Material Fallback
+	{
+		get
+		{
+			if ( _fallback is not null ) return _fallback;
+			lock ( _createLock )
+			{
+				_fallback ??= Material.Create( AssetPath( "materials/fallback" ), "shaders/complex.shader" );
+				_fallback.Set( "Color", Texture.White );
+				SetSurfaceDefaults( _fallback, null );
+			}
+
+			return _fallback;
+		}
+	}
+
+	Texture _flatNormal, _rough, _black;
+
+	static Texture Solid( string name, byte r, byte g, byte b )
+	{
+		var pixels = new byte[4 * 4 * 4];
+		for ( int i = 0; i < pixels.Length; i += 4 )
+		{
+			pixels[i] = r;
+			pixels[i + 1] = g;
+			pixels[i + 2] = b;
+			pixels[i + 3] = 255;
+		}
+
+		return Texture.Create( 4, 4, ImageFormat.RGBA8888 ).WithName( name ).WithData( pixels ).Finish();
+	}
+
+	/// <summary>
+	/// Every surface input the game's material doesn't provide has to be given a plain value: the shader
+	/// fills an input left empty with a checkerboard, which shows as dark squares wherever light is indirect.
+	/// Call with the creation lock held.
+	/// </summary>
+	void SetSurfaceDefaults( Material material, Texture normal )
+	{
+		_flatNormal ??= Solid( AssetPath( "materials/flat_normal" ), 128, 128, 255 );
+		_rough ??= Solid( AssetPath( "materials/rough" ), 200, 200, 200 );
+		_black ??= Solid( AssetPath( "materials/black" ), 0, 0, 0 );
+
+		material.Set( "Normal", normal ?? _flatNormal );
+		material.Set( "Roughness", _rough );
+		material.Set( "Metalness", _black );
+		material.Set( "AmbientOcclusion", Texture.White );
+	}
+
+	Material CreateMaterial( XmlNode node, string key )
+	{
+		string shader = node.Get( "Shader", "Illum" );
+		if ( shader.Equals( "Nodraw", StringComparison.OrdinalIgnoreCase ) ) return null;
+
+		// Light beams are planes the game lights up with a shader of its own; drawn plainly they are white slabs.
+		string materialName = node.Get( "Name", "" );
+		if ( materialName.Equals( "laser", StringComparison.OrdinalIgnoreCase ) || materialName.Contains( "laser_beam", StringComparison.OrdinalIgnoreCase ) || materialName.Contains( "lightbeam", StringComparison.OrdinalIgnoreCase ) ) return null;
+
+		string diffuse = null, bump = null;
+		var textures = node.Child( "Textures" );
+		if ( textures is not null )
+		{
+			foreach ( var texture in textures.ChildrenNamed( "Texture" ) )
+			{
+				string map = texture.Get( "Map", "" );
+				if ( map.Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) diffuse = ResolveTexture( texture.Get( "File" ) );
+				else if ( map.Equals( "Bumpmap", StringComparison.OrdinalIgnoreCase ) || map.Equals( "Normal", StringComparison.OrdinalIgnoreCase ) ) bump = ResolveTexture( texture.Get( "File" ) );
+			}
+		}
+
+		var color = diffuse is null ? null : LoadTexture( diffuse, false );
+		var normal = bump is null ? null : LoadTexture( bump, true );
+
+		float opacity = node.GetFloat( "Opacity", 1f );
+		float alphaTest = node.GetFloat( "AlphaTest", 0f );
+
+		// Markings laid over a surface are blended in by the see-through part of their picture.
+		bool overlay = node.Get( "StringGenMask", "" ).Contains( "%DECAL", StringComparison.OrdinalIgnoreCase );
+
+		// Parts flagged as never drawn or as stand-ins for collision are left out, whatever shader they name.
+		int flags = node.GetInt( "MtlFlags", 0 );
+		if ( ( flags & 0x400 ) != 0 || ( flags & 0x2000 ) != 0 ) return null;
+		var tint = ParseColor( node.Get( "Diffuse" ) );
+
+		lock ( _createLock )
+		{
+			var material = Material.Create( AssetPath( "materials/" + key ), "shaders/complex.shader" );
+			if ( alphaTest > 0f ) material.SetFeature( "F_ALPHA_TEST", 1 );
+			else if ( opacity < 0.99f || overlay ) material.SetFeature( "F_TRANSLUCENT", 1 );
+
+			material.Set( "Color", color ?? Texture.White );
+			SetSurfaceDefaults( material, normal );
+
+			// Without a texture the material's own colour is all there is to see.
+			if ( color is null ) material.Set( "g_vColorTint", tint );
+			if ( alphaTest > 0f ) material.Set( "g_flAlphaTestReference", alphaTest );
+			if ( opacity < 0.99f ) material.Set( "g_flOpacityScale", opacity );
+			return material;
+		}
+	}
+
+	static Color ParseColor( string text )
+	{
+		if ( string.IsNullOrEmpty( text ) ) return Color.White;
+		var parts = text.Split( ',' );
+		if ( parts.Length < 3 ) return Color.White;
+		return new Color( parts[0].ToFloat( 1f ), parts[1].ToFloat( 1f ), parts[2].ToFloat( 1f ) );
+	}
+
+	/// <summary>
+	/// CryEngine space (X right, Y forward, Z up, metres) to scene space (X forward, Y left, Z up, inches).
+	/// </summary>
+	public static Vector3 ToScene( System.Numerics.Vector3 v ) => new Vector3( v.Y, -v.X, v.Z ) * Scale;
+
+	public static Vector3 ToSceneDirection( System.Numerics.Vector3 v ) => new Vector3( v.Y, -v.X, v.Z );
+
+	public object CreateLock => _createLock;
+
+	/// <summary>Scene rotation for a rotation in the game's axes: the same turn, seen through the axis swap.</summary>
+	public static Rotation ToSceneRotation( System.Numerics.Quaternion q ) => new Rotation( q.Y, -q.X, q.Z, q.W );
+
+	readonly Dictionary<string, Formats.DbaFile> _animations = new();
+
+	/// <summary>An animation database, read once and kept.</summary>
+	public Formats.DbaFile LoadAnimations( string file )
+	{
+		file = Formats.PakFile.Normalize( file );
+		lock ( _animations )
+		{
+			if ( _animations.TryGetValue( file, out var known ) ) return known;
+
+			Formats.DbaFile database = null;
+			try
+			{
+				var data = ReadFile( file );
+				if ( data is not null ) database = new Formats.DbaFile( data );
+			}
+			catch ( Exception e )
+			{
+				Log.Warning( $"Crysis: couldn't read animations {file}: {e.Message}" );
+			}
+
+			_animations[file] = database;
+			return database;
+		}
+	}
+}

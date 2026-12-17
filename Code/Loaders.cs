@@ -32,6 +32,9 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 	string _name;
 	Func<string, bool> _keep;
 
+	// Set when only some of the parts' materials are wanted, by their names: a rotor's blades apart from its blur.
+	Func<string, bool> _keepMaterial;
+
 	// Set when the model is to wear another of the game's materials than the one its file names: a vehicle's other paint.
 	string _material;
 
@@ -44,9 +47,9 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 	/// <summary>
 	/// Build a model from only the parts of a file that <paramref name="keep"/> picks, such as one piece of something broken.
 	/// </summary>
-	public static Model Build( GameMount host, string file, string name, Func<string, bool> keep, bool hollow = false, string material = null )
+	public static Model Build( GameMount host, string file, string name, Func<string, bool> keep, bool hollow = false, string material = null, Func<string, bool> keepMaterial = null )
 	{
-		var loader = new ModelLoader( file ) { _host = host, _name = name, _keep = keep, _hollow = hollow, _material = material };
+		var loader = new ModelLoader( file ) { _host = host, _name = name, _keep = keep, _hollow = hollow, _material = material, _keepMaterial = keepMaterial };
 		return loader.Load() as Model;
 	}
 
@@ -273,6 +276,7 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 
 			foreach ( var subset in part.Subsets )
 			{
+				if ( _keepMaterial is not null && !_keepMaterial( H.SubMaterialName( _file, _material ?? cgf.MaterialName, subset.MaterialId ) ?? "" ) ) continue;
 				var material = H.LoadMaterial( _file, _material ?? cgf.MaterialName, subset.MaterialId );
 				if ( material is null ) continue;
 

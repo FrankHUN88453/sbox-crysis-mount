@@ -14,11 +14,43 @@ namespace CrysisMount.Weapons;
 /// </summary>
 public sealed partial class MountedWeapon
 {
-	/// <summary>What can be fitted, as "name|bone|model".</summary>
+	/// <summary>What can be fitted, as "name|attachment|model|bone": the game's name for where it goes, and the bone that is on.</summary>
 	[Property] public List<string> Accessories { get; set; } = new();
+
+	/// <summary>The game's zoom modes for the weapon, as "accessory|zoom stages|near view angle|model at the eye|scope offset".</summary>
+	[Property] public List<string> Sights { get; set; } = new();
+
+	/// <summary>The zoom mode in use: the one a fitted accessory brings, else the weapon's own.</summary>
+	(string Accessory, float[] Stages, float Near, string Eye, Vector3? Offset, string Mask, float Blur)? Sight
+	{
+		get
+		{
+			string[] own = null;
+			foreach ( var entry in Sights )
+			{
+				var parts = entry.Split( '|' );
+				if ( parts.Length < 4 ) continue;
+				if ( parts[0].Length == 0 ) { own ??= parts; continue; }
+				if ( IsFitted( parts[0] ) ) return Make( parts );
+			}
+			return own is null ? null : Make( own );
+
+			static float Number( string text, float fallback ) =>
+				float.TryParse( text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var f ) ? f : fallback;
+
+			static (string, float[], float, string, Vector3?, string, float) Make( string[] parts )
+			{
+				var offset = parts.Length > 4 ? parts[4].Split( ',' ) : Array.Empty<string>();
+				Vector3? at = offset.Length == 3 ? new Vector3( Number( offset[0], 0f ), Number( offset[1], 0f ), Number( offset[2], 0f ) ) : null;
+				string mask = parts.Length > 6 ? parts[5] : "";
+				float blur = parts.Length > 6 ? Number( parts[6], 0f ) : 0f;
+				return (parts[0], parts[1].Split( ',' ).Select( x => Number( x, 1f ) ).ToArray(), Number( parts[2], 0f ), parts[3], at, mask, blur);
+			}
+		}
+	}
 	[Property] public List<string> QuietFireSounds { get; set; } = new();
 
-	/// <summary>Parts the weapon always carries, such as its magazine, as "name|bone|model".</summary>
+	/// <summary>Parts the weapon always carries, such as its magazine, as "name|attachment|model|bone".</summary>
 	[Property] public List<string> BuiltIn { get; set; } = new();
 
 	/// <summary>Names of what is fitted right now, separated by commas.</summary>
@@ -39,14 +71,31 @@ public sealed partial class MountedWeapon
 	static string NameOf( string entry ) => entry.Split( '|' )[0];
 	static string ModelOf( string entry ) => entry.Split( '|' )[2];
 
+	/// <summary>The bone of the weapon's model a part sits on.</summary>
+	static string JointOf( string entry )
+	{
+		var parts = entry.Split( '|' );
+		return parts.Length > 3 ? parts[3] : parts[1];
+	}
+
 	/// <summary>Whether something sits on the muzzle, which quiets the shot.</summary>
 	bool Quiet => Accessories.Any( x => IsFitted( NameOf( x ) ) && Bone( x ).Contains( "silencer" ) );
 
-	/// <summary>Whether a sight is fitted, and how far it zooms.</summary>
+	/// <summary>The zoom stage the sight is at, as the mouse wheel steps it while looking through; and the stage the view is on its way to it at.</summary>
+	int _stage;
+	float _stageShown;
+
+	/// <summary>How far the sight in use zooms: the game's zoom stage it is at, eased from one stage to the next.</summary>
 	float SightZoom
 	{
 		get
 		{
+			if ( Sight is { } sight && sight.Stages.Length > 0 )
+			{
+				float at = Math.Clamp( _stageShown, 0f, sight.Stages.Length - 1 );
+				int low = (int)MathF.Floor( at ), high = Math.Min( low + 1, sight.Stages.Length - 1 );
+				return Math.Max( 1f, sight.Stages[low] + ( sight.Stages[high] - sight.Stages[low] ) * ( at - low ) );
+			}
 			foreach ( var entry in Accessories )
 			{
 				if ( !IsFitted( NameOf( entry ) ) ) continue;
@@ -164,6 +213,9 @@ public sealed partial class MountedWeapon
 				return name.Contains( "sniper" ) ? "libs/ui/hud_scopesniper.gfx" : "libs/ui/hud_scopeassault.gfx";
 			}
 
+			// A weapon's own scope with a model for the eye, as the launcher's: the game shows it in the sniper's
+			// movie, which keeps a crosshair for the launcher.
+			if ( Sight is { Accessory.Length: 0, Near: > 0f } own && own.Eye.Length > 0 ) return "libs/ui/hud_scopesniper.gfx";
 			return null;
 		}
 	}
@@ -186,15 +238,45 @@ public sealed partial class MountedWeapon
 				_scopeScreens[file] = screen;
 			}
 		}
+		if ( screen is not null )
+		{
+			// The movie keeps the launcher's crosshair beside the rifle's; the game's script shows only the one
+			// for the weapon in hand.
+			bool launcher = GameObject.Name.Contains( "law", StringComparison.OrdinalIgnoreCase );
+			foreach ( var (name, hide) in new[] { ("CrossHairLAW", !launcher), ("CrossHairSniper", launcher) } )
+				foreach ( var item in screen.Root.FindAll( name ) )
+					if ( item.Hidden != hide ) { item.Hidden = hide; screen.Touch(); }
+		}
 
 		bool through = screen is not null && Scene.Camera.IsValid();
+		var sight = Sight;
+		StepZoom( through, sight?.Stages, screen );
+		var scopePart = sight is { } s && s.Accessory.Length > 0 && _shown.TryGetValue( s.Accessory, out var part ) && part.IsValid() ? part : null;
+		// A weapon's own scope has no part of its own to stand in for: its model for the eye is shown by itself.
+		if ( scopePart is null && sight is { Accessory.Length: 0, Near: > 0f } ownSight && ownSight.Eye.Length > 0 ) scopePart = OwnEye( ownSight.Eye, through );
+		else if ( _ownEye.IsValid() ) _ownEye.Enabled = false;
 		if ( through != _through && ViewModel.IsValid() )
 		{
 			_through = through;
-			// Faded out rather than switched off: the weapon's animations still have to run behind the scope.
+			// Faded out rather than switched off: the weapon's animations still have to run behind the scope. The
+			// scope itself stays, drawn as the game draws it at the eye (see PlaceViewModel), and where the game has
+			// a model of its own for the eye that is shown in the scope's place.
 			foreach ( var shown in ViewModel.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) )
-				shown.Tint = through ? Color.White.WithAlpha( 0f ) : Color.White;
+			{
+				bool keep = through && scopePart is not null && sight.Value.Near > 0f && shown.GameObject == scopePart;
+				shown.Tint = through && !keep ? Color.White.WithAlpha( 0f ) : Color.White;
+			}
+			if ( scopePart?.Components.Get<ModelRenderer>() is { } scopeModel && sight is { } at )
+			{
+				string want = through && at.Eye.Length > 0 ? at.Eye : Accessories.Where( x => NameOf( x ) == at.Accessory ).Select( ModelOf ).FirstOrDefault();
+				if ( want is not null && scopeModel.Model?.ResourcePath != want ) scopeModel.Model = Model.Load( want );
+				ShowEyeGlass( scopeModel, !through );
+			}
 		}
+		_scopeAtEye = through && scopePart is not null && sight is { Near: > 0f } ? scopePart : null;
+		_nearView = sight?.Near ?? 0f;
+		_scopeOffset = sight?.Offset;
+		BlurWhileZoomed( sight?.Mask, sight?.Blur ?? 0f );
 
 		if ( !through ) return;
 
@@ -215,25 +297,192 @@ public sealed partial class MountedWeapon
 		var all = new Rect( 0f, 0f, Screen.Width, Screen.Height );
 		screen.Draw( hud, new Rect( 512f - wide * 0.5f + shift.x, shift.y, wide, 768f ), all );
 
-		// Whatever the picture leaves bare at the edges of a wide screen is closed off like the rest of the surround.
-		if ( screen.Ink is { } drawn && _scopeMiddle.ContainsKey( file ) )
+	}
+
+	/// <summary>
+	/// The mouse wheel steps a sight with more than one zoom stage in and out while it is looked through, as in the
+	/// game; the scope's movie shows the stage as its own zoom numbers do. Back at the first stage once lowered.
+	/// </summary>
+	void StepZoom( bool through, float[] stages, Hud.MovieScreen screen )
+	{
+		if ( !through || stages is not { Length: > 1 } )
 		{
-			var dark = Color.Black.WithAlpha( 0.55f );
-			var none = Vector4.Zero;
-			var clear = Color.Transparent;
-			foreach ( var rect in new[]
-			{
-				new Rect( 0f, 0f, drawn.Left, Screen.Height ),
-				new Rect( drawn.Right, 0f, Screen.Width - drawn.Right, Screen.Height ),
-				new Rect( drawn.Left, 0f, drawn.Width, drawn.Top ),
-				new Rect( drawn.Left, drawn.Bottom, drawn.Width, Screen.Height - drawn.Bottom ),
-			} )
-			{
-				if ( rect.Width <= 0.5f || rect.Height <= 0.5f ) continue;
-				var bare = rect;
-				hud.DrawRect( bare, dark, none, none, clear );
-			}
+			if ( _aim < 0.5f ) _stage = 0;
 		}
+		else if ( !Input.MouseWheel.IsNearZeroLength )
+		{
+			int next = Math.Clamp( _stage + ( Input.MouseWheel.y > 0f ? 1 : -1 ), 0, stages.Length - 1 );
+			// The wheel is the sight's while looking through, not the inventory's.
+			Input.MouseWheel = default;
+			Input.ReleaseAction( "SlotNext" );
+			Input.ReleaseAction( "SlotPrev" );
+			_stage = next;
+		}
+
+		_stageShown = _stage < _stageShown ? MathF.Max( _stage, _stageShown - Time.Delta * 4f ) : MathF.Min( _stage, _stageShown + Time.Delta * 4f );
+
+		if ( screen is null ) return;
+		// The movie's zoom numbers: its first frame shows the first stage, the frame its "zoom1_2" run stops at the second.
+		foreach ( var item in screen.Root.FindAll( "ZoomLevel" ) )
+		{
+			if ( item.Clip is not { } level ) continue;
+			int frame = _stage == 0 ? 0 : level.Definition.Stops.Where( x => x > 0 ).DefaultIfEmpty( 0 ).Min();
+			if ( level.Frame != frame ) { level.Hold( frame ); screen.Touch(); }
+		}
+	}
+
+	Weapons.ScopeBlur _blur;
+	GameObject _ownEye;
+
+	/// <summary>The model the game shows at the eye for a weapon's own scope, shown only while looked through.</summary>
+	GameObject OwnEye( string model, bool through )
+	{
+		if ( !ViewModel.IsValid() ) return null;
+		if ( !_ownEye.IsValid() )
+		{
+			_ownEye = new GameObject( ViewModel, false, "Scope at the eye" );
+			_ownEye.Flags |= GameObjectFlags.NotSaved | GameObjectFlags.NotNetworked;
+			var shown = _ownEye.AddComponent<ModelRenderer>();
+			var like = ViewModel.Components.Get<ModelRenderer>( FindMode.EverythingInSelfAndDescendants );
+			if ( like is not null ) shown.RenderOptions.Overlay = like.RenderOptions.Overlay;
+			shown.RenderType = ModelRenderer.ShadowRenderType.Off;
+		}
+		var renderer = _ownEye.Components.Get<ModelRenderer>( FindMode.EverythingInSelf );
+		if ( renderer.Model?.ResourcePath != model ) renderer.Model = Model.Load( model );
+		// The game's model for the eye is made in its own frame, the game's: ahead along its second axis, up its third.
+		_ownEye.LocalPosition = Vector3.Zero;
+		_ownEye.LocalRotation = Rotation.FromYaw( -90f );
+		_ownEye.Enabled = through;
+		return _ownEye;
+	}
+
+	/// <summary>The game blurs the view as its zoom mode says while the weapon is raised to the eye.</summary>
+	void BlurWhileZoomed( string mask, float amount )
+	{
+		bool wanted = !IsProxy && _aim > 0.01f && amount > 0f && !string.IsNullOrEmpty( mask ) && Scene.Camera.IsValid();
+		if ( !wanted )
+		{
+			if ( _blur.IsValid() ) _blur.Enabled = false;
+			return;
+		}
+
+		if ( !_blur.IsValid() || _blur.GameObject != Scene.Camera.GameObject )
+		{
+			_blur = Scene.Camera.GameObject.Components.Get<Weapons.ScopeBlur>( FindMode.EverythingInSelf )
+				?? Scene.Camera.GameObject.Components.Create<Weapons.ScopeBlur>();
+			_blur.Flags |= ComponentFlags.NotSaved | ComponentFlags.NotNetworked;
+		}
+		if ( _blur.MaskFile != mask )
+		{
+			_blur.MaskFile = mask;
+			_blur.Mask = GameMount.Current?.LoadTexture( mask, false );
+		}
+		_blur.Amount = amount;
+		_blur.Fade = Math.Clamp( _aim, 0f, 1f );
+		_blur.Enabled = _blur.Mask is not null;
+	}
+
+	/// <summary>The scope drawn at the eye while looked through, and the narrow view angle the game draws it with.</summary>
+	GameObject _scopeAtEye;
+	float _nearView;
+	Vector3? _scopeOffset;
+
+	/// <summary>
+	/// The game draws a scope that is looked through with a view angle of its own, far narrower than the scene's,
+	/// so its eyepiece rings the view. The same picture comes of keeping its depth and spreading it across the view
+	/// by how much wider the scene's angle is.
+	/// </summary>
+	void DrawScopeAtEye( CameraComponent camera, in CameraView view )
+	{
+		var scope = _scopeAtEye;
+		if ( !scope.IsValid() )
+		{
+			if ( _spread.IsValid() ) { _spread.WorldScale = Vector3.One; _spread = null; }
+			return;
+		}
+		_spread = scope;
+
+		// The game's view angles are measured top to bottom.
+		float aspect = Screen.Width / MathF.Max( 1f, Screen.Height );
+		// The scope is drawn as at the sight's first zoom stage whatever stage it is at: the game draws it with its
+		// own fixed view angle, and the layer it is drawn on here does not narrow with the further stages.
+		float first = Sight is { Stages.Length: > 0 } st ? Math.Max( 1f, st.Stages[0] ) : SightZoom;
+		float fov = camera.FieldOfView * ( 1f + ( SightZoom - 1f ) * _aim ) / ( 1f + ( first - 1f ) * _aim );
+		float half = fov.DegreeToRadian() * 0.5f;
+		float sceneHalf = camera.FovAxis == CameraComponent.Axis.Vertical ? half : MathF.Atan( MathF.Tan( half ) / aspect );
+		float nearHalf = ( _nearView * 0.5f ).DegreeToRadian();
+		float spread = MathF.Tan( sceneHalf ) / MathF.Max( MathF.Tan( nearHalf ), 0.0001f );
+		spread = 1f + ( spread - 1f ) * Math.Clamp( ( _aim - 0.85f ) / 0.15f, 0f, 1f );
+
+		// Across the view is every way but the one along it: the part's own axis nearest the view's is kept.
+		var forward = view.Rotation.Forward;
+		var rotation = scope.WorldRotation;
+		float fx = MathF.Abs( Vector3.Dot( rotation.Forward, forward ) ), fy = MathF.Abs( Vector3.Dot( rotation.Left, forward ) ), fz = MathF.Abs( Vector3.Dot( rotation.Up, forward ) );
+		scope.WorldScale = fx >= fy && fx >= fz ? new Vector3( 1f, spread, spread ) : fy >= fz ? new Vector3( spread, 1f, spread ) : new Vector3( spread, spread, 1f );
+
+		// The game sets the scope before the eye by its own offset (across, ahead, up, in metres), its tube on the
+		// line of sight.
+		if ( _scopeOffset is { } offset && scope.Components.Get<ModelRenderer>()?.Model is { } model )
+		{
+			var middle = model.Bounds.Center;
+			// The tube runs along the model's own axis nearest the line of sight.
+			int along = fx >= fy && fx >= fz ? 0 : fy >= fz ? 1 : 2;
+			// The tube's line is through the middle of its glass, where the game's file has a glass for it.
+			if ( GameMount.Current?.SubsetMiddle( model.ResourcePath, "refraction" ) is { } glass ) middle = glass;
+			middle[along] = 0f;
+			// How far ahead is the game's; across, the tube is set on the line of sight, as the game's own
+			// sideways offset is measured from the model's origin rather than from its tube.
+			var want = view.Position + view.Rotation.Forward * offset.y * GameMount.Scale;
+			scope.WorldPosition = want - rotation * ( middle * scope.WorldScale );
+
+			// The game draws its weapons with a nearer near plane than the camera here has. A model for the eye that
+			// starts closer than that is made larger about the eye by as much as it is moved off: it looks the same.
+			float nearest = float.MaxValue;
+			foreach ( var x in new[] { model.Bounds.Mins.x, model.Bounds.Maxs.x } )
+				foreach ( var y in new[] { model.Bounds.Mins.y, model.Bounds.Maxs.y } )
+					foreach ( var z in new[] { model.Bounds.Mins.z, model.Bounds.Maxs.z } )
+						nearest = MathF.Min( nearest, Vector3.Dot( scope.WorldTransform.PointToWorld( new Vector3( x, y, z ) ) - view.Position, forward ) );
+			float clear = camera.ZNear * 1.25f;
+			if ( nearest < clear )
+			{
+				float grow = Math.Min( clear / MathF.Max( nearest, 0.01f ), 8f );
+				scope.WorldScale *= grow;
+				scope.WorldPosition = view.Position + ( scope.WorldPosition - view.Position ) * grow;
+			}
+			return;
+		}
+
+		var local = view.Rotation.Inverse * ( scope.WorldPosition - view.Position );
+		scope.WorldPosition = view.Position + view.Rotation * new Vector3( local.x, local.y * spread, local.z * spread );
+	}
+
+	GameObject _spread;
+
+	static Material _unseen;
+
+	/// <summary>
+	/// A scope's outer eyepiece glass (its "google" material) closes the tube while the scope is only carried; the
+	/// game leaves it out while the scope is looked through, so the scope's own crosshair and inner glass show.
+	/// </summary>
+	static void ShowEyeGlass( ModelRenderer scope, bool shown )
+	{
+		if ( scope.Model is not { } model ) return;
+		var materials = model.Materials.ToList();
+		for ( int i = 0; i < materials.Count; i++ )
+		{
+			if ( materials[i].Shader?.ResourcePath?.Contains( "lens" ) == true ) continue;
+			if ( !string.Equals( GameMount.Current?.SubMaterialOf( materials[i] ), "google", StringComparison.OrdinalIgnoreCase ) ) continue;
+			if ( shown ) { scope.Materials.SetOverride( i, null ); continue; }
+			_unseen ??= MakeUnseen();
+			scope.Materials.SetOverride( i, _unseen );
+		}
+	}
+
+	static Material MakeUnseen()
+	{
+		var material = Material.Create( "crytek_unseen", "shaders/crytek/cloak.shader" );
+		material.Set( "Unseen", 1f );
+		return material;
 	}
 
 	/// <summary>Keeps a model on its bone for everything that is fitted, and removes the rest.</summary>
@@ -268,7 +517,7 @@ public sealed partial class MountedWeapon
 				_shown[name] = shown;
 			}
 
-			if ( renderer.TryGetBoneTransform( Bone( entry ), out var bone ) )
+			if ( renderer.TryGetBoneTransform( JointOf( entry ), out var bone ) )
 			{
 				// The part rides on the weapon's model: the view is moved after this each frame, and a part left
 				// standing in the world would trail a frame behind every turn of the head. Bone and model are read
@@ -285,7 +534,7 @@ public sealed partial class MountedWeapon
 				shown.WorldPosition = bone.Position;
 
 				// A magazine is handled during a reload, so it turns with its own bone.
-				var own = always ? renderer.Model.Bones.GetBone( Bone( entry ) ) : null;
+				var own = always ? renderer.Model.Bones.GetBone( JointOf( entry ) ) : null;
 				// Measured on the rifle: a silencer or a scope set on its bone lies along the barrel to a tenth of a
 				// degree, while one turned with the weapon's body alone lies a quarter turn across it.
 				if ( SeatOnBone )
@@ -312,7 +561,7 @@ public sealed partial class MountedWeapon
 
 				// The mounting bone says where; which way the part faces follows the body of the weapon it sits on,
 				// since both were modelled facing the same way.
-				var body = renderer.Model.Bones.GetBone( Bone( entry ) )?.Parent;
+				var body = renderer.Model.Bones.GetBone( JointOf( entry ) )?.Parent;
 				if ( body is not null && renderer.TryGetBoneTransform( body.Name, out var bodyNow ) )
 					shown.WorldRotation = bodyNow.Rotation * BindRotation( body ).Inverse;
 				else
@@ -376,6 +625,19 @@ public sealed partial class MountedWeapon
 	/// <summary>What the crosshair drawing last did, for finding out why one doesn't show.</summary>
 	public static string CrosshairTrace { get; private set; } = "never asked";
 
+	/// <summary>
+	/// The wearer was hit from one side, 1 to 4 (front, right, back, left): the game's crosshair plays the mark on that
+	/// side, as its own setDamageDirection does.
+	/// </summary>
+	public static void ShowHitSide( int side )
+	{
+		if ( _crossScreen is null || side < 1 || side > 4 ) return;
+		var mark = _crossScreen.Root.Find( $"DamageDirection/Damage{side}" );
+		if ( mark?.Clip is null ) return;
+		mark.Clip.GotoLabel( "play", true );
+		_crossScreen.Touch();
+	}
+
 	bool DrawGameCrosshair( Vector2 center, float fade )
 	{
 		CrosshairTrace = $"asked: use {Suit.ExoSuit.UseGameScreen} owner {Owner.IsValid()} movie {_crossScreen is not null} centre {center} fade {fade}";
@@ -388,8 +650,9 @@ public sealed partial class MountedWeapon
 			_crossScreen = Hud.MovieScreen.Open( "libs/ui/hud_crosshair.gfx" );
 			if ( _crossScreen is not null )
 			{
-				// Only the crosshair itself is wanted out of this movie; its other parts answer to things the game does.
-				foreach ( var name in new[] { "DamageDirection", "Line", "RootFriendlyCross", "RootInteractiveIcons" } )
+				// The crosshair and its marks for where a hit came from are wanted out of this movie; its other parts
+				// answer to things the game does.
+				foreach ( var name in new[] { "Line", "RootFriendlyCross", "RootInteractiveIcons" } )
 					foreach ( var part in _crossScreen.Root.Items.Values )
 						if ( string.Equals( part.Name, name, StringComparison.OrdinalIgnoreCase ) ) part.Hidden = true;
 			}
@@ -533,7 +796,7 @@ public sealed partial class MountedWeapon
 	/// </summary>
 	new sealed class Slot
 	{
-		public string Bone;
+		public string Bone, Joint;
 		public List<int> Indices;
 		public MovieScreen Screen;
 		public GfxFile.Affine Place;
@@ -629,7 +892,7 @@ public sealed partial class MountedWeapon
 			string bone = Bone( Accessories[i] );
 			if ( !byBone.TryGetValue( bone, out var slot ) )
 			{
-				slot = new Slot { Bone = bone, Indices = new List<int>() };
+				slot = new Slot { Bone = bone, Joint = JointOf( Accessories[i] ), Indices = new List<int>() };
 				if ( layout is not null && layout.TryGetValue( bone, out var offset ) ) slot.Offset = offset;
 				byBone[bone] = slot;
 				_slots.Add( slot );
@@ -656,7 +919,7 @@ public sealed partial class MountedWeapon
 		float middle = 0f;
 		for ( int s = 0; s < _slots.Count; s++ )
 		{
-			points[s] = renderer.TryGetBoneTransform( _slots[s].Bone, out var bone )
+			points[s] = renderer.TryGetBoneTransform( _slots[s].Joint, out var bone )
 				? camera.PointToScreenPixels( bone.Position )
 				: new Vector2( Screen.Width * 0.5f, Screen.Height * 0.5f );
 			middle += points[s].x / _slots.Count;
@@ -925,26 +1188,6 @@ public sealed partial class MountedWeapon
 		_hoveredSlot = _hoveredOption = -1;
 	}
 
-	static Dictionary<string, string> _texts;
-
-	/// <summary>What the game shows on screen for one of its names, from its English text table; null when it has none.</summary>
-	static string GameText( string key )
-	{
-		if ( _texts is null )
-		{
-			var data = GameMount.Current?.ReadFile( "languages/game_text_messages.xml" );
-			if ( data is null ) return null;
-
-			_texts = new( StringComparer.OrdinalIgnoreCase );
-			var table = System.Text.Encoding.UTF8.GetString( data );
-			foreach ( System.Text.RegularExpressions.Match row in System.Text.RegularExpressions.Regex.Matches( table, @"<Row\b.*?</Row>", System.Text.RegularExpressions.RegexOptions.Singleline ) )
-			{
-				var cells = System.Text.RegularExpressions.Regex.Matches( row.Value, @"<Data[^>]*>(.*?)</Data>", System.Text.RegularExpressions.RegexOptions.Singleline );
-				if ( cells.Count < 2 ) continue;
-				_texts.TryAdd( cells[0].Groups[1].Value.Trim(), System.Net.WebUtility.HtmlDecode( cells[1].Groups[1].Value.Trim() ) );
-			}
-		}
-
-		return _texts.TryGetValue( key, out var text ) && text.Length > 0 ? text : null;
-	}
+	/// <summary>What the game shows on screen for one of its names, from its English text tables; null when it has none.</summary>
+	static string GameText( string key ) => CrysisMount.Hud.GameTexts.Find( key );
 }

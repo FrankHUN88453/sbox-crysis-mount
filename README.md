@@ -10,7 +10,7 @@ The assembly is named after the studio rather than the game so that it can hold 
 
 ## Status
 
-Work in progress, and rough. It was developed against the `island` level, the eleven hand-held weapons, the game's soldiers and animals and its wheeled vehicles; other levels load through the same code but have not been checked. Expect missing features and wrong-looking things. See [Known gaps](#known-gaps).
+Work in progress, and rough. It was developed against the `island` level, the eleven hand-held weapons, the game's soldiers and animals, its vehicles and its props; other levels load through the same code but have not been checked. Expect missing features and wrong-looking things. See [Known gaps](#known-gaps).
 
 ## Installing
 
@@ -44,7 +44,9 @@ To work on the mount instead, clone this repository into `<s&box install>/mounts
 | Particle libraries | Muzzle flashes, shell casings, impacts, explosions |
 | Level `terrain.dat`, terrain colour tiles, mission and entity archetype files | A level prefab: terrain, placed objects, buildings, vegetation |
 | `.cdf` character definitions, entity archetypes and equipment packs | Soldiers and animals to spawn, on the engine's own NPC behaviour |
-| Vehicle scripts | Wheeled vehicles on the mount's own driving and damage |
+| Vehicle scripts and their animations | Cars, tracked vehicles, boats and aircraft on the mount's own driving and damage, with their seats, turrets, cameras and HUDs |
+| `MaterialEffects.xml` and the effect libraries | Bullet impacts per surface: particles, holes and sounds |
+| Prop archetypes (`libs/entityarchetypes/props.xml`) | Spawnable barrels, crates and tanks that break, explode or leak as in the game |
 | `.gfx` HUD movies, `libs/ui/*.xml` and the English text table | The game's own HUD screens, played as they are: the suit readout and menu, the accessory screen, scopes and crosshairs |
 | Material effect flow graphs and the game's `.cfg` settings | The suit's mode-change picture effects, recharge and healing timings |
 
@@ -56,6 +58,7 @@ To work on the mount instead, clone this repository into `<s&box install>/mounts
 - **Levels**: the game's levels are listed as maps wherever s&box lets you choose one (Maps > Mounts > Crysis Remastered). `crysis_level <name>` in the console (host only) swaps the running map for one, for example `crysis_level island`. Level prefabs are also listed under `levels/`.
 - **Characters**: soldiers and animals under their own group in the spawn list. Nobody is placed in advance.
 - **Vehicles**: prefabs under `vehicles/`. Use to get in; the free seat nearest you is taken.
+- **Props**: prefabs under `props/`: barrels, crates and tanks with the game's own behaviour (explosive barrels burn and blow up, oil drums leak and leave a pool).
 - **Suit**: an item in the weapon list (or `exosuit` in the console), worn while it is in your inventory. Its readout, its mode ring (hold the middle mouse button, point at a mode, let go; not while the tool gun is out), the mode-change readout, the picture effects and the spoken lines are all played from the game's own files. `H` also cycles the modes. Energy and healing follow the game's own settings; how much faster or stronger each mode makes you is the mount's own, since the game keeps that in its program rather than its files.
 
 Objects the game stores with a broken state fall apart when damaged, structures built from jointed parts lose those parts one at a time, small props can be pushed around, and fuel drums explode.

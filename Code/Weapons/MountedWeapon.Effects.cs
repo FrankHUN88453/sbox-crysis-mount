@@ -12,6 +12,8 @@ public sealed partial class MountedWeapon
 
 	/// <summary>The game's effect for the spent case, and the bone it is thrown from.</summary>
 	[Property] public string ShellEffect { get; set; } = "";
+	/// <summary>The game's name for the round it fires, which decides what a hit looks and sounds like.</summary>
+	[Property] public string Ammo { get; set; } = "";
 	[Property] public string ShellBone { get; set; } = "";
 
 	/// <summary>How far the light of a shot reaches, in metres. Zero for none.</summary>
@@ -142,6 +144,9 @@ public sealed partial class MountedWeapon
 		_sinceImpact = 0;
 
 		string surface = shot.Surface?.ResourceName?.ToLowerInvariant() ?? "";
+		// What the game's own table of hits says for this round on this surface.
+		if ( Effects.MaterialEffects.PlayHit( string.IsNullOrEmpty( Ammo ) ? "bullet" : Ammo, surface, shot.HitPosition, shot.Normal, shot.HitObject ) ) return;
+
 		string kind = "default";
 		foreach ( var (name, effect) in Impacts )
 		{

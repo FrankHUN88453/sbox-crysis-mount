@@ -91,6 +91,55 @@ public sealed class GfxFile
 		public Rgba Color = Rgba.White;
 		public int Align;
 		public string Variable, Text;
+		/// <summary>The font its words are drawn in, by the movie's id for it; -1 for none.</summary>
+		public int Font = -1;
+		public bool WordWrap, Multiline;
+		/// <summary>Space kept at its left and right, the first line's indent and the gap between lines, all in twips.</summary>
+		public float LeftMargin, RightMargin, Indent, Leading;
+	}
+
+	/// <summary>
+	/// A font the movie carries: the outline of each letter as a shape, which letter each stands for, and how far
+	/// each moves the pen. Outlines are in the font's own units, <see cref="Em"/> to its height.
+	/// </summary>
+	public sealed class Font
+	{
+		public int Id;
+		public string Name;
+		public bool Bold, Italic;
+		public float Em = 1024f, Ascent, Descent, Leading;
+		public Shape[] Glyphs;
+		public float[] Advances;
+		public Dictionary<int, int> Index = new();
+		/// <summary>Which letter each glyph stands for, by the glyph's place in the font.</summary>
+		public int[] Codes;
+
+		/// <summary>Whether the letters have outlines at all: a font can stand in for one kept in another movie.</summary>
+		public bool HasOutlines
+		{
+			get
+			{
+				if ( Glyphs is null ) return false;
+				foreach ( var glyph in Glyphs ) if ( glyph is not null && glyph.FillEdges.Count > 0 && glyph.FillEdges[0].Count > 0 ) return true;
+				return false;
+			}
+		}
+	}
+
+	/// <summary>Words fixed in the movie: runs of glyphs of a font, each placed by the movie's tools.</summary>
+	public sealed class StaticText
+	{
+		public int Id;
+		public Affine Matrix;
+		public List<TextRun> Runs = new();
+	}
+
+	public sealed class TextRun
+	{
+		public int Font;
+		public Rgba Color = Rgba.White;
+		public float X, Y, Height;
+		public List<(int Glyph, float Advance)> Glyphs = new();
 	}
 
 	public sealed class Placement
@@ -124,6 +173,13 @@ public sealed class GfxFile
 	public Dictionary<int, Clip> Clips = new();
 	public Dictionary<int, Image> Images = new();
 	public Dictionary<string, int> Exports = new( StringComparer.OrdinalIgnoreCase );
+	public Dictionary<int, Font> Fonts = new();
+	public Dictionary<int, StaticText> Statics = new();
+	/// <summary>For each font its text is set in, the font that has the letters' outlines: its own or one from another movie.</summary>
+	public Dictionary<int, Font> Lettering = new();
+
+	/// <summary>What the movie takes from other movies: its id for each, and the movie and name it comes under there.</summary>
+	public Dictionary<int, (string File, string Name)> Imports = new();
 
 	byte[] _data;
 	int _pos, _bitPos;
@@ -203,6 +259,20 @@ public sealed class GfxFile
 					case 37:
 						ReadText();
 						break;
+					case 11: case 33:
+						ReadStatic( code == 33, next );
+						break;
+					case 48: case 75:
+						ReadFont( code == 75, next );
+						break;
+					case 57: case 71:
+					{
+						string file = String();
+						if ( code == 71 ) _pos += 2;
+						int count = U16();
+						for ( int i = 0; i < count; i++ ) { int id = U16(); Imports[id] = (file, String()); }
+						break;
+					}
 					case 39:
 					{
 						var child = new Clip { Id = U16() };
@@ -244,6 +314,8 @@ public sealed class GfxFile
 						if ( image.Rgba is not null ) Images[image.Id] = image;
 						break;
 					}
+					// The GFx exporter's pictures kept outside the movie, under their own file name beside it.
+					case 1001:
 					case 1009:
 					{
 						var image = new Image { Id = U16() };
@@ -313,12 +385,21 @@ public sealed class GfxFile
 		bool hasText = (a & 0x80) != 0, hasColor = (a & 4) != 0, hasMax = (a & 2) != 0, hasFont = (a & 1) != 0;
 		bool hasClass = (b & 0x80) != 0, hasLayout = (b & 0x20) != 0;
 
-		if ( hasFont ) U16();
+		text.WordWrap = (a & 0x40) != 0;
+		text.Multiline = (a & 0x20) != 0;
+		if ( hasFont ) text.Font = U16();
 		if ( hasClass ) String();
 		if ( hasFont ) text.Height = U16();
 		if ( hasColor ) text.Color = ReadColor( true );
 		if ( hasMax ) U16();
-		if ( hasLayout ) { text.Align = _data[_pos++]; _pos += 8; }
+		if ( hasLayout )
+		{
+			text.Align = _data[_pos++];
+			text.LeftMargin = U16();
+			text.RightMargin = U16();
+			text.Indent = U16();
+			text.Leading = (short)U16();
+		}
 		text.Variable = String();
 		if ( hasText ) text.Text = String();
 		Texts[text.Id] = text;
@@ -334,8 +415,22 @@ public sealed class GfxFile
 			_pos++;
 		}
 
-		int fillBase = 0, lineBase = 0;
 		ReadStyles( shape, version );
+		ReadRecords( shape, version, false );
+		Shapes[shape.Id] = shape;
+	}
+
+	/// <summary>
+	/// The edges of a shape, or of one letter of a font: a letter has no styles of its own and is filled with its one fill.
+	/// </summary>
+	void ReadRecords( Shape shape, int version, bool letter )
+	{
+		int fillBase = 0, lineBase = 0;
+		if ( letter )
+		{
+			shape.Fills.Add( new FillStyle { Color = Rgba.White } );
+			shape.FillEdges.Add( new List<Edge>() );
+		}
 
 		_bitPos = 0;
 		int fillBits = (int)Bits( 4 ), lineBits = (int)Bits( 4 );
@@ -371,7 +466,7 @@ public sealed class GfxFile
 				if ( (flags & 2) != 0 ) fill0 = (int)Bits( fillBits );
 				if ( (flags & 4) != 0 ) fill1 = (int)Bits( fillBits );
 				if ( (flags & 8) != 0 ) line = (int)Bits( lineBits );
-				if ( (flags & 16) != 0 )
+				if ( (flags & 16) != 0 && !letter )
 				{
 					Align();
 					fillBase = shape.Fills.Count;
@@ -405,7 +500,106 @@ public sealed class GfxFile
 		}
 
 		Align();
-		Shapes[shape.Id] = shape;
+	}
+
+	void ReadStatic( bool alpha, int end )
+	{
+		var text = new StaticText { Id = U16() };
+		ReadRect( out _, out _, out _, out _ );
+		text.Matrix = ReadMatrix();
+		int glyphBits = _data[_pos++], advanceBits = _data[_pos++];
+
+		TextRun last = null;
+		while ( _pos < end )
+		{
+			int flags = _data[_pos++];
+			if ( flags == 0 ) break;
+
+			var run = new TextRun();
+			if ( last is not null ) { run.Font = last.Font; run.Color = last.Color; run.Height = last.Height; run.Y = last.Y; run.X = float.NaN; }
+			if ( (flags & 8) != 0 ) run.Font = U16();
+			if ( (flags & 4) != 0 ) run.Color = ReadColor( alpha );
+			if ( (flags & 1) != 0 ) run.X = (short)U16();
+			if ( (flags & 2) != 0 ) run.Y = (short)U16();
+			if ( (flags & 8) != 0 ) run.Height = U16();
+			int count = _data[_pos++];
+			_bitPos = 0;
+			for ( int i = 0; i < count; i++ )
+			{
+				int glyph = (int)Bits( glyphBits );
+				float advance = SBits( advanceBits );
+				run.Glyphs.Add( (glyph, advance) );
+			}
+			Align();
+			text.Runs.Add( run );
+			last = run;
+		}
+
+		Statics[text.Id] = text;
+	}
+
+	void ReadFont( bool third, int end )
+	{
+		var font = new Font { Id = U16() };
+		int flags = _data[_pos++];
+		_pos++;
+		int nameLength = _data[_pos++];
+		font.Name = Encoding.UTF8.GetString( _data, _pos, nameLength ).TrimEnd( '\0' );
+		_pos += nameLength;
+		font.Bold = (flags & 1) != 0;
+		font.Italic = (flags & 2) != 0;
+		bool layout = (flags & 0x80) != 0, wideOffsets = (flags & 8) != 0, wideCodes = (flags & 4) != 0;
+		// The third kind keeps its outlines twenty times finer, as twips are to pixels.
+		font.Em = third ? 1024f * 20f : 1024f;
+
+		int count = U16();
+		int table = _pos;
+		font.Glyphs = new Shape[count];
+		font.Codes = new int[count];
+
+		// A font whose outlines the exporter took out keeps only which letters it has: the first place would be
+		// past its own table of places if it had one.
+		int first = count == 0 ? 0 : wideOffsets ? (int)BitConverter.ToUInt32( _data, _pos ) : BitConverter.ToUInt16( _data, _pos );
+		bool stripped = count > 0 && first != count * ( wideOffsets ? 4 : 2 ) + ( wideOffsets ? 4 : 2 );
+		if ( stripped )
+		{
+			for ( int i = 0; i < count; i++ ) font.Glyphs[i] = new Shape();
+		}
+		else
+		{
+			var offsets = new int[count];
+			for ( int i = 0; i < count; i++ ) offsets[i] = wideOffsets ? (int)U32() : U16();
+			// After the outlines' places, where the table of which letter each stands for begins.
+			int codesAt = table + ( wideOffsets ? (int)U32() : U16() );
+
+			for ( int i = 0; i < count; i++ )
+			{
+				_pos = table + offsets[i];
+				var glyph = new Shape();
+				try { ReadRecords( glyph, third ? 3 : 2, true ); }
+				catch ( IndexOutOfRangeException ) { }
+				font.Glyphs[i] = glyph;
+			}
+			_pos = codesAt;
+		}
+
+		for ( int i = 0; i < count; i++ )
+		{
+			int code = wideCodes ? U16() : _data[_pos++];
+			font.Codes[i] = code;
+			font.Index.TryAdd( code, i );
+		}
+
+		if ( layout && _pos + 6 <= end )
+		{
+			font.Ascent = U16();
+			font.Descent = U16();
+			font.Leading = (short)U16();
+			font.Advances = new float[count];
+			for ( int i = 0; i < count && _pos + 2 <= end; i++ ) font.Advances[i] = (short)U16();
+		}
+
+		Fonts[font.Id] = font;
 	}
 
 	void ReadStyles( Shape shape, int version )

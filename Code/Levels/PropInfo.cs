@@ -24,6 +24,8 @@ public sealed class PropInfo
 	public bool Explodes;
 	public float BlastDamage, BlastRadius, BlastDelay;
 	public string BlastEffect = "", BurnEffect = "";
+	/// <summary>The mark an explosion leaves on the ground about it, by the game's decal material.</summary>
+	public string BlastDecal = "";
 
 	/// <summary>How long loose pieces lie about after it breaks, in seconds; zero when the files don't say.</summary>
 	public float DebrisLife;
@@ -38,7 +40,7 @@ public sealed class PropInfo
 		Mass = Mass, Density = Density, RigidBody = RigidBody, Pushable = Pushable,
 		Health = Health, DamageThreshold = DamageThreshold, BulletProof = BulletProof, BlastProof = BlastProof,
 		Explodes = Explodes, BlastDamage = BlastDamage, BlastRadius = BlastRadius, BlastDelay = BlastDelay,
-		BlastEffect = BlastEffect, BurnEffect = BurnEffect, DebrisLife = DebrisLife,
+		BlastEffect = BlastEffect, BurnEffect = BurnEffect, BlastDecal = BlastDecal, DebrisLife = DebrisLife,
 		MaxLeaks = MaxLeaks, LeakPush = LeakPush, LeakSeconds = LeakSeconds, LeakEffect = LeakEffect,
 	};
 
@@ -85,6 +87,7 @@ public sealed class PropInfo
 			info.BlastRadius = Number( blast, "Radius", info.BlastRadius );
 			info.BlastDelay = Number( blast, "Delay", info.BlastDelay );
 			info.BlastEffect = Text( blast, "Effect", info.BlastEffect );
+			info.BlastDecal = Text( blast, "Decal", info.BlastDecal );
 			info.Explodes = Flag( blast, "bExplode", info.Explodes );
 
 			var waiting = blast.Child( "DelayEffect" );
@@ -108,7 +111,8 @@ public sealed class PropInfo
 			// A leak lasts until the pressure or what is inside runs out, whichever the files have going first.
 			float pressure = Number( leak, "Pressure", 5f ), pressureDecay = Number( leak, "PressureDecay", 2f );
 			float volume = Number( leak, "Volume", 5f ), volumeDecay = Number( leak, "VolumeDecay", 1.5f );
-			float byPressure = pressureDecay > 0.01f ? pressure / pressureDecay : 10f;
+			// Without pressure (a barrel of oil) it runs until it is empty.
+			float byPressure = pressure <= 0f ? float.MaxValue : pressureDecay > 0.01f ? pressure / pressureDecay : 10f;
 			float byVolume = volumeDecay > 0.01f ? volume / volumeDecay : 10f;
 			info.LeakSeconds = Math.Clamp( MathF.Min( byPressure, byVolume ), 1f, 20f );
 			info.LeakEffect = Text( leak.Child( "Effect" ), "Effect", info.LeakEffect );

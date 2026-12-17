@@ -46,7 +46,23 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 		("idle_nw", "relaxed/relaxed_idle_nw_01", true),
 		("walk_nw", "relaxed/relaxed_walk_nw_forward_slow_01", true),
 		("run_nw", "relaxed/relaxed_run_nw_forward_fast_01", true),
+		("reload", "combat/combat_reloadfullchamberub_rifle_01", false),
+		("reload_pistol", "combat/combat_reloadfullchamberub_pistol_01", false),
+		("reload_shotgun", "combat/combat_reloadloopub_shotgun_01", true),
 	};
+
+	/// <summary>
+	/// The game's reloads move only the upper body (it lays them over whatever the legs do): the rest of the body
+	/// stands as in this pose meanwhile.
+	/// </summary>
+	static readonly Dictionary<string, string> UnderneathOf = new( StringComparer.OrdinalIgnoreCase )
+	{
+		["reload"] = "aim",
+		["reload_pistol"] = "idle_pistol",
+		["reload_shotgun"] = "aim",
+	};
+
+	static readonly string[] Feet = { "bip01 l foot", "bip01 r foot" };
 
 	const string HumanDatabase = "animations/human/male/male.dba";
 
@@ -452,11 +468,55 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 			}
 		}
 
+		// Where the feet stand at rest, to stand every animation on the same ground.
+		float restFeet = float.MaxValue;
+		foreach ( var foot in Feet )
+			if ( skeleton.Find( foot ) is >= 0 and var at ) restFeet = MathF.Min( restFeet, skeleton.World[at].Translation.Z );
+
 		var frame = new Transform[count];
-		foreach ( var (name, database, animation, loop) in FindAnimations( definition ) )
+		var posed = new (N.Vector3 Position, N.Quaternion Rotation)[count];
+		var all = FindAnimations( definition );
+		foreach ( var (name, database, animation, loop) in all )
 		{
 			int frames = Math.Clamp( animation.End - animation.Start + 1, 1, 900 );
 			var sequence = builder.AddAnimation( name, 1f / animation.SecondsPerFrame ).WithLooping( loop );
+
+			var under = UnderneathOf.TryGetValue( name, out var underName ) ? all.FirstOrDefault( x => x.Name == underName ) : default;
+
+			void Pose( int f )
+			{
+				for ( int i = 0; i < count; i++ )
+				{
+					var position = bindPosition[i];
+					var rotation = bindRotation[i];
+					uint controller = skeleton.Controllers[i];
+					if ( controller != 0 && !database.Sample( animation, controller, animation.Start + f, ref position, ref rotation ) && under.Animation is not null )
+					{
+						int underFrames = Math.Max( under.Animation.End - under.Animation.Start + 1, 1 );
+						under.Database.Sample( under.Animation, controller, under.Animation.Start + f % underFrames, ref position, ref rotation );
+					}
+					posed[i] = (position, rotation);
+				}
+			}
+
+			// Some of the game's animations keep the body lower than the ground the others stand on (its relaxed
+			// stances): such a one is lifted, all through, by what puts its feet back where they stand at rest.
+			float lift = 0f;
+			if ( restFeet < float.MaxValue )
+			{
+				Pose( 0 );
+				var world = new N.Matrix4x4[count];
+				float feet = float.MaxValue;
+				for ( int i = 0; i < count; i++ )
+				{
+					var m = N.Matrix4x4.CreateFromQuaternion( posed[i].Rotation ) * N.Matrix4x4.CreateTranslation( posed[i].Position );
+					world[i] = skeleton.Parents[i] >= 0 ? m * world[skeleton.Parents[i]] : m;
+				}
+				foreach ( var foot in Feet )
+					if ( skeleton.Find( foot ) is >= 0 and var at ) feet = MathF.Min( feet, world[at].Translation.Z );
+				// Only a body sunk well into the ground: a crouch or a flinch keeps its feet down and needs nothing.
+				if ( feet < float.MaxValue && restFeet - feet > 0.12f ) lift = restFeet - feet;
+			}
 
 			// The root carries the character forward through a walk; in a game the walking does that, so it stays put.
 			// How far it would have gone says how fast the animation walks.
@@ -464,17 +524,16 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 
 			for ( int f = 0; f < frames; f++ )
 			{
+				Pose( f );
 				for ( int i = 0; i < count; i++ )
 				{
-					var position = bindPosition[i];
-					var rotation = bindRotation[i];
-					if ( skeleton.Controllers[i] != 0 ) database.Sample( animation, skeleton.Controllers[i], animation.Start + f, ref position, ref rotation );
+					var (position, rotation) = posed[i];
 
 					if ( skeleton.Parents[i] < 0 )
 					{
 						if ( f == 0 ) first = position;
 						last = position;
-						position = new N.Vector3( bindPosition[i].X, bindPosition[i].Y, position.Z );
+						position = new N.Vector3( bindPosition[i].X, bindPosition[i].Y, position.Z + lift );
 					}
 
 					frame[i] = new Transform( GameMount.ToScene( position ), GameMount.ToSceneRotation( rotation ) );

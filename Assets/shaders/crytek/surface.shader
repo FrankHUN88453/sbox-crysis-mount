@@ -7,12 +7,14 @@
 // fine pattern laid over it, and a glow of its own. Some materials also answer light in ways the engine's
 // standard lighting has no place for (stretched highlights, light through leaves, soft skin, the nap of cloth);
 // those are added light by light in Light below.
-// Written for this mount; it holds nothing of the game's own.
+// Written for this mount. The sparks below behave as the game's suit draws them; their values come from the
+// installed game's material files at run time.
 import sbox.surface.v1;
 
 public struct CrytekPaint
 {
 	public float4 Color : COLOR0;
+	public float3 Spot;              // the mesh's own position (object space, before skinning), for patterns that stay on it
 }
 
 [Features( FeatureSet.Common ), VertexLayout( VertexLayout.Common ), Stream( Stream.Color )]
@@ -70,6 +72,20 @@ public struct CrytekSurface : ISurface
 	// how solid it is. At 1 the glow shines only where that channel says; at 1 the surface is smoothed by it.
 	[Group( "Glow", 50 ), Range( 0, 1 )] float GlowByFourth = 0;
 	[Group( "Material", 20 ), Range( 0, 1 )] float SmoothByFourth = 0;
+
+	// Sparks: thin lines of light that drift through the body of the model (not along its picture), as the game's
+	// powered suit shows them, with the values its material files give. They lie where three waves across the
+	// model's own space, averaged, pass through nothing; the relief picture makes them waver, they grow towards the
+	// outline, and they show only where the picture's fourth channel lets them. None at a multiplier of 0.
+	[Group( "Sparks", 55 ), Color] float3 SparksColor = float3( 1, 1, 1 );
+	[Group( "Sparks", 55 ), Range( 0, 32 )] float SparksMultiplier = 0;
+	[Group( "Sparks", 55 ), Range( 0, 16 )] float SparksPow = 4;
+	[Group( "Sparks", 55 ), Range( 0, 100 )] float SparksPhase = 10;      // waves per metre of the model
+	[Group( "Sparks", 55 ), Range( 0, 16 )] float SparksFrequency = 4;    // how fast they drift
+	[Group( "Sparks", 55 ), Range( 0, 2 )] float SparksEdgeBase = 0.2;    // how much shows seen straight on
+	[Group( "Sparks", 55 ), Range( 0, 4 )] float SparksEdgeGain = 1;      // and how much more at the outline
+	[Group( "Sparks", 55 ), Range( 0.5, 8 )] float SparksEdgePower = 2;
+	[Group( "Sparks", 55 ), Range( 0, 4 )] float SparksScale = 1;         // the mount's own match of the game's brightness to this engine's
 
 	// How deep the lowest point of the height picture seems to lie, as a share of one repeat of the picture. None at 0.
 	[Group( "Depth", 60 ), Range( 0, 0.1 )] float Depth = 0;
@@ -132,6 +148,7 @@ public struct CrytekSurface : ISurface
 		}
 
 		values.Color.rgb = SrgbGammaToLinear( values.Color.rgb );
+		values.Spot = v.ObjectPosition;
 
 		if ( Sway > 0.0001 )
 		{
@@ -235,6 +252,16 @@ public struct CrytekSurface : ISurface
 			glows *= pow( saturate( 0.5 + 0.25 * ( a + b ) ), GlowPulseSharp ) * 3.0;
 		}
 		o.Emission = lerp( float3( 1, 1, 1 ), base, GlowOnPicture ) * GlowColor * glows;
+
+		if ( SparksMultiplier > 0.0001 )
+		{
+			// The model is in inches here; the game's values count in metres.
+			float3 at = i.Varyings.Spot * ( SparksPhase / 39.37 ) - bump * ( SparksPhase * 0.2 ) + i.Time * 0.25 * SparksFrequency;
+			float3 waves = sin( at );
+			float crossing = 1.0 - abs( dot( waves, float3( 0.3333, 0.3333, 0.3333 ) ) );
+			float outline = SparksEdgeBase + SparksEdgeGain * pow( max( 1.0 - saturate( dot( o.Normal, i.View ) ), 0.0001 ), SparksEdgePower );
+			o.Emission += pow( max( crossing, 0.0001 ), SparksPow ) * SparksMultiplier * outline * SparksColor * color.a * SparksScale;
+		}
 
 		// Cut out: the pass cuts at a line of its own, so the picture's opacity is scaled to bring this material's
 		// line onto it. Seen through: as solid as the picture says, and no more than the material allows.

@@ -123,6 +123,7 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 			}
 
 			// The game's spread is in degrees of cone, damage in its own hit points - close enough to use as is.
+			weapon.AiDamage = _definition.AiDamage;
 			weapon.Ballistics = new BaseCombatWeapon.BallisticConfig
 			{
 				Damage = _definition.Damage * 0.35f,
@@ -142,7 +143,7 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 			weapon.BuiltIn = _definition.BuiltIn.Select( x =>
 			{
 				var parts = x.Split( (char)124 );
-				return $"{parts[0]}|{parts[1]}|{Host.AssetPath( GameMount.ModelPath( parts[2] ) )}";
+				return $"{parts[0]}|{parts[1]}|{Host.AssetPath( GameMount.ModelPath( parts[2] ) )}|{( parts.Length > 3 ? parts[3] : parts[1] )}";
 			} ).ToList();
 			weapon.ProjectileModel = string.IsNullOrEmpty( _definition.ProjectileModel ) ? "" : Host.AssetPath( GameMount.ModelPath( _definition.ProjectileModel ) );
 			weapon.ProjectileSpeed = _definition.ProjectileSpeed * GameMount.Scale;
@@ -165,12 +166,19 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 			weapon.MuzzleEffect = _definition.MuzzleEffect;
 			weapon.MuzzleBone = _definition.MuzzleBone;
 			weapon.ShellEffect = _definition.ShellEffect;
+			weapon.Ammo = _definition.AmmoType ?? "";
 			weapon.ShellBone = _definition.ShellBone;
 			weapon.FlashRadius = _definition.FlashRadius;
 			weapon.Accessories = _definition.Accessories.Select( x =>
 			{
 				var parts = x.Split( '|' );
-				return $"{parts[0]}|{parts[1]}|{Host.AssetPath( GameMount.ModelPath( parts[2] ) )}";
+				return $"{parts[0]}|{parts[1]}|{Host.AssetPath( GameMount.ModelPath( parts[2] ) )}|{( parts.Length > 3 ? parts[3] : parts[1] )}";
+			} ).ToList();
+			weapon.Sights = _definition.Sights.Select( x =>
+			{
+				var parts = x.Split( '|' );
+				if ( parts.Length > 4 && parts[3].Length > 0 ) parts[3] = Host.AssetPath( GameMount.ModelPath( parts[3] ) );
+				return string.Join( "|", parts );
 			} ).ToList();
 			weapon.Kick = _definition.Pellets > 1 ? 2.2f : Math.Clamp( _definition.Damage / 90f, 0.3f, 2.5f );
 			if ( _definition.HoldType == WeaponHolds.Pistol ) weapon.ViewOffset = new Vector3( 17f, -6f, -6f );
@@ -232,6 +240,8 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 					animator.Renderer = skinned;
 					animator.Muzzle = muzzle;
 
+					AddBoneParts( visual, skinned );
+
 					// The weapon's skeleton includes the arms that hold it; the arm model rides on those bones.
 					// Bare hands are their own arms: a second pair laid over them would only double them.
 				if ( Host.FileExists( ArmsFile ) && !_definition.ViewModel.Contains( "arms", StringComparison.OrdinalIgnoreCase ) )
@@ -253,6 +263,48 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 			}
 
 			return builder.Create();
+		}
+
+		/// <summary>
+		/// The parts the game's character definition holds on bones of the first person model (the Hurricane's barrel
+		/// and engine): each rides its bone, sitting on it as the definition places it with the model at rest.
+		/// </summary>
+		void AddBoneParts( GameObject visual, SkinnedModelRenderer skinned )
+		{
+			if ( string.IsNullOrEmpty( _definition.ViewParts ) ) return;
+			var parts = Characters.CharacterDefinition.Read( Host, _definition.ViewParts );
+			if ( parts is null || parts.Attachments.Count == 0 ) return;
+
+			Formats.CgfFile skeleton;
+			try { skeleton = new Formats.CgfFile( Host.ReadFile( _definition.ViewModel ) ); }
+			catch ( Exception ) { return; }
+
+			foreach ( var part in parts.Attachments )
+			{
+				if ( part.Skin || part.Face || string.IsNullOrEmpty( part.BoneName ) ) continue;
+				var bone = skeleton.Bones.FirstOrDefault( x => string.Equals( x.Name, part.BoneName, StringComparison.OrdinalIgnoreCase ) );
+				if ( bone is null || !Host.FileExists( part.Binding ) ) continue;
+				if ( !System.Numerics.Matrix4x4.Decompose( bone.BoneToWorld, out _, out var boneRotation, out var bonePosition ) ) continue;
+
+				var model = Model.Load( Host.AssetPath( GameMount.ModelPath( part.Binding ) ) );
+				if ( !model.IsValid() || model.IsError ) continue;
+
+				var atRest = new Transform( GameMount.ToScene( bonePosition ), GameMount.ToSceneRotation( boneRotation ) );
+				var placed = new Transform( GameMount.ToScene( part.Position ), GameMount.ToSceneRotation( part.Rotation ) );
+
+				var go = new GameObject( visual, true, $"Part {part.Name}" );
+				var renderer = go.AddComponent<ModelRenderer>();
+				renderer.Model = model;
+				renderer.RenderOptions.Game = false;
+				renderer.RenderOptions.Overlay = true;
+				var rider = go.AddComponent<BoneRider>();
+				rider.Renderer = skinned;
+				rider.Bone = part.BoneName.ToLowerInvariant();
+				// The definition places its parts in a frame of the model shifted from the one the model's bones are
+				// kept in (the same shift for every part), and each part is made about its bone's pivot: so a part
+				// sits right on its bone, turned as the definition turns it against the bone.
+				rider.Offset = new global::Transform( Vector3.Zero, atRest.ToLocal( placed ).Rotation );
+			}
 		}
 	}
 }

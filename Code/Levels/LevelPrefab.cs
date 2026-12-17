@@ -206,56 +206,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 				go.AddComponent<ModelRenderer>().Model = model;
 				go.AddComponent<ModelCollider>().Model = model;
 
-				// How the thing behaves is the game's own account of it: whether it can be moved and what it weighs,
-				// what it takes to destroy and what happens then, whether it leaks when holed.
-				var info = item.Info ?? new PropInfo();
-				var extent = model.Bounds.Size * go.LocalScale;
-				float longest = MathF.Max( extent.x, MathF.Max( extent.y, extent.z ) );
-				bool movable = item.Info is null ? item.Loose : info.RigidBody;
-
-				// Only models small enough to have a hull of their own can be set moving.
-				if ( movable && longest < 230f )
-				{
-					var rigid = go.AddComponent<Rigidbody>();
-					rigid.StartAsleep = true;
-
-					// A stated weight is used as it is; a density is turned into one by how much room the thing takes up,
-					// reckoning that it fills about a third of the box around it.
-					float volume = extent.x * extent.y * extent.z / ( GameMount.Scale * GameMount.Scale * GameMount.Scale );
-					float mass = info.Mass > 0f ? info.Mass : item.Mass > 0f ? item.Mass : info.Density > 0f ? info.Density * volume * 0.33f : 0f;
-					if ( mass > 0f ) rigid.MassOverride = Math.Clamp( mass, 0.5f, 5000f );
-					go.AddComponent<Items.Loose>();
-				}
-
-				if ( info.MaxLeaks > 0 )
-				{
-					var leaky = go.AddComponent<Items.Leaky>();
-					leaky.MaxLeaks = info.MaxLeaks;
-					leaky.Push = MathF.Max( info.LeakPush, 10f );
-					leaky.Seconds = info.LeakSeconds;
-					leaky.Effect = info.LeakEffect;
-				}
-
-				// It can be destroyed if the game gives it health, or if its model carries a broken state.
-				bool carriesBroken = Host.BrokenParts( item.Model ).Count > 0;
-				if ( info.Health > 0f || carriesBroken )
-				{
-					var breakable = go.AddComponent<Items.Breakable>();
-					breakable.File = item.Model;
-					breakable.Health = info.Health > 0f ? info.Health * DamageScale : Math.Clamp( extent.Length * 0.6f, 15f, 120f );
-					breakable.Threshold = info.DamageThreshold * DamageScale;
-					breakable.BulletProof = info.BulletProof;
-					breakable.BlastProof = info.BlastProof;
-					breakable.Explosive = info.Explodes && info.BlastRadius > 0.5f;
-					breakable.BlastRadius = Math.Clamp( info.BlastRadius, 1f, 25f ) * GameMount.Scale;
-					breakable.BlastDamage = info.BlastDamage * DamageScale;
-					breakable.BlastEffect = info.BlastEffect;
-					breakable.Fuse = info.BlastDelay;
-					breakable.BurnEffect = info.BurnEffect;
-					breakable.DebrisLife = info.DebrisLife;
-					if ( info.DestroyedModel.Length > 0 && Host.FileExists( info.DestroyedModel ) )
-						breakable.DestroyedModel = Host.AssetPath( GameMount.ModelPath( info.DestroyedModel ) );
-				}
+				PropSetup.Apply( Host, go, model, item.Model, item.Info, item.Loose, item.Mass, DamageScale );
 
 				// The game's axes seen through the axis swap: its forward is forward here, its right is the other way from left.
 				if ( item.Spin != System.Numerics.Vector3.Zero )
@@ -546,7 +497,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 	readonly Dictionary<string, PropInfo> _kindInfo = new( StringComparer.OrdinalIgnoreCase );
 
 	/// <summary>The game counts damage and health on a larger scale than weapons deal here; both are brought down alike.</summary>
-	const float DamageScale = 0.35f;
+	internal const float DamageScale = 0.35f;
 
 	Dictionary<string, string> ReadLibrary( string library )
 	{

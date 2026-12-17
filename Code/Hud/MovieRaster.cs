@@ -7,7 +7,8 @@ namespace CrysisMount.Hud;
 
 /// <summary>
 /// Paints a playing clip of one of the game's vector movies into a picture: its filled outlines, its strokes
-/// and its masks. Text is not painted; where each piece of text goes is noted for whoever shows the picture.
+/// and its masks, and its text in the game's own letters. Text whose letters the game's files don't have is not painted;
+/// where it goes is noted for whoever shows the picture.
 /// </summary>
 public sealed class MovieRaster
 {
@@ -17,6 +18,9 @@ public sealed class MovieRaster
 		public float X, Y, Width, Height, Size;
 		public Rgba Color;
 		public int Align;
+		/// <summary>The font the movie names for it, when its letters aren't in the game's files: the game takes those from the system.</summary>
+		public string Font;
+		public bool Bold;
 	}
 
 	public readonly int Width, Height;
@@ -33,6 +37,32 @@ public sealed class MovieRaster
 	readonly List<float> _crossings = new();
 	float[] _cover = new float[0];
 
+	/// <summary>
+	/// For each picture being painted into, the box of pixels anything was painted in: only that much is cleared,
+	/// laid under a mask or handed on, rather than the whole picture every time.
+	/// </summary>
+	readonly Dictionary<float[], (int X0, int Y0, int X1, int Y1)> _used = new( ReferenceEqualityComparer.Instance );
+
+	/// <summary>The box of the picture handed on last time, which must be handed on again to be emptied.</summary>
+	(int X0, int Y0, int X1, int Y1)? _shown;
+
+	void Grow( float[] picture, int x0, int y0, int x1, int y1 )
+	{
+		x0 = Math.Max( x0, 0 ); y0 = Math.Max( y0, 0 ); x1 = Math.Min( x1, Width - 1 ); y1 = Math.Min( y1, Height - 1 );
+		if ( x0 > x1 || y0 > y1 ) return;
+		_used[picture] = _used.TryGetValue( picture, out var box )
+			? (Math.Min( box.X0, x0 ), Math.Min( box.Y0, y0 ), Math.Max( box.X1, x1 ), Math.Max( box.Y1, y1 ))
+			: (x0, y0, x1, y1);
+	}
+
+	/// <summary>Empty what was painted into a picture.</summary>
+	void Empty( float[] picture )
+	{
+		if ( !_used.Remove( picture, out var box ) ) return;
+		int run = ( box.X1 - box.X0 + 1 ) * 4;
+		for ( int y = box.Y0; y <= box.Y1; y++ ) Array.Clear( picture, ( y * Width + box.X0 ) * 4, run );
+	}
+
 	public MovieRaster( int width, int height )
 	{
 		Width = Math.Max( 1, width );
@@ -44,26 +74,40 @@ public sealed class MovieRaster
 	/// <summary>Paint the clip afresh. <paramref name="place"/> takes the movie's own units to pixels of the picture.</summary>
 	public void Paint( MovieClip clip, Affine place )
 	{
-		Array.Clear( _main );
+		Empty( _main );
 		Texts.Clear();
 		_target = _main;
 		PaintClip( clip, place, Rgba.White );
 
-		for ( int i = 0; i < Width * Height; i++ )
-		{
-			float a = Math.Clamp( _main[i * 4 + 3], 0f, 1f );
-			float inv = a > 0.001f ? 1f / a : 0f;
-			Pixels[i * 4] = (byte)Math.Clamp( _main[i * 4] * inv * 255f, 0f, 255f );
-			Pixels[i * 4 + 1] = (byte)Math.Clamp( _main[i * 4 + 1] * inv * 255f, 0f, 255f );
-			Pixels[i * 4 + 2] = (byte)Math.Clamp( _main[i * 4 + 2] * inv * 255f, 0f, 255f );
-			Pixels[i * 4 + 3] = (byte)( a * 255f );
-		}
+		// Handed on is what was painted now and what was painted last time, which is to be emptied.
+		(int X0, int Y0, int X1, int Y1)? now = _used.TryGetValue( _main, out var painted ) ? painted : null;
+		var hand = now;
+		if ( _shown is { } before )
+			hand = hand is { } box ? (Math.Min( box.X0, before.X0 ), Math.Min( box.Y0, before.Y0 ), Math.Max( box.X1, before.X1 ), Math.Max( box.Y1, before.Y1 )) : before;
+		_shown = now;
+		if ( hand is not { } area ) return;
+
+		for ( int y = area.Y0; y <= area.Y1; y++ )
+			for ( int i = y * Width + area.X0, end = y * Width + area.X1; i <= end; i++ )
+			{
+				float a = Math.Clamp( _main[i * 4 + 3], 0f, 1f );
+				if ( a <= 0.001f )
+				{
+					Pixels[i * 4] = Pixels[i * 4 + 1] = Pixels[i * 4 + 2] = Pixels[i * 4 + 3] = 0;
+					continue;
+				}
+				float inv = 1f / a;
+				Pixels[i * 4] = (byte)Math.Clamp( _main[i * 4] * inv * 255f, 0f, 255f );
+				Pixels[i * 4 + 1] = (byte)Math.Clamp( _main[i * 4 + 1] * inv * 255f, 0f, 255f );
+				Pixels[i * 4 + 2] = (byte)Math.Clamp( _main[i * 4 + 2] * inv * 255f, 0f, 255f );
+				Pixels[i * 4 + 3] = (byte)( a * 255f );
+			}
 	}
 
 	float[] Borrow()
 	{
 		var buffer = _spare.Count > 0 ? _spare.Pop() : new float[Width * Height * 4];
-		Array.Clear( buffer );
+		Empty( buffer );
 		return buffer;
 	}
 
@@ -79,7 +123,12 @@ public sealed class MovieRaster
 			// What was painted under the mask shows only where the mask has something.
 			var masked = _target;
 			_target = behind;
-			for ( int i = 0; i < Width * Height; i++ )
+			if ( _used.TryGetValue( masked, out var under ) && _used.TryGetValue( maskPicture, out var cut ) )
+			{
+				int x0 = Math.Max( under.X0, cut.X0 ), y0 = Math.Max( under.Y0, cut.Y0 ), x1 = Math.Min( under.X1, cut.X1 ), y1 = Math.Min( under.Y1, cut.Y1 );
+				if ( x0 <= x1 && y0 <= y1 ) Grow( _target, x0, y0, x1, y1 );
+				for ( int y = y0; y <= y1; y++ )
+				for ( int i = y * Width + x0, end = y * Width + x1; i <= end; i++ )
 			{
 				float keep = Math.Clamp( maskPicture[i * 4 + 3], 0f, 1f );
 				if ( keep <= 0f || masked[i * 4 + 3] <= 0f ) continue;
@@ -88,6 +137,7 @@ public sealed class MovieRaster
 				_target[i * 4 + 1] = masked[i * 4 + 1] * keep + _target[i * 4 + 1] * ( 1f - a );
 				_target[i * 4 + 2] = masked[i * 4 + 2] * keep + _target[i * 4 + 2] * ( 1f - a );
 				_target[i * 4 + 3] = a + _target[i * 4 + 3] * ( 1f - a );
+			}
 			}
 
 			_spare.Push( masked );
@@ -140,6 +190,10 @@ public sealed class MovieRaster
 			string shown = item.Text ?? Plain( text.Text );
 			if ( string.IsNullOrEmpty( shown ) ) return;
 
+			var color = new Rgba { R = text.Color.R * shade.R, G = text.Color.G * shade.G, B = text.Color.B * shade.B, A = text.Color.A * shade.A };
+			if ( !solid && color.A <= 0.003f ) return;
+			if ( text.Font >= 0 && movie.Lettering.TryGetValue( text.Font, out var font ) && PaintWords( font, text, shown, here, solid ? Rgba.White : color, solid ) ) return;
+
 			// Text keeps upright; where its box lands and how tall its letters come out is what is passed on.
 			float x0 = here.A * text.MinX + here.C * text.MinY + here.Tx, y0 = here.B * text.MinX + here.D * text.MinY + here.Ty;
 			float x1 = here.A * text.MaxX + here.C * text.MaxY + here.Tx, y1 = here.B * text.MaxX + here.D * text.MaxY + here.Ty;
@@ -149,11 +203,107 @@ public sealed class MovieRaster
 				Text = shown, X = MathF.Min( x0, x1 ), Y = MathF.Min( y0, y1 ), Width = MathF.Abs( x1 - x0 ), Height = MathF.Abs( y1 - y0 ), Size = tall,
 				Color = new Rgba { R = text.Color.R * shade.R, G = text.Color.G * shade.G, B = text.Color.B * shade.B, A = text.Color.A * shade.A },
 				Align = AlignOf( text ),
+				Font = text.Font >= 0 && movie.Fonts.TryGetValue( text.Font, out var named ) ? named.Name : null,
+				Bold = text.Font >= 0 && movie.Fonts.TryGetValue( text.Font, out var heavy ) && heavy.Bold,
 			} );
 		}
 	}
 
 	GfxFile _movie;
+
+	/// <summary>
+	/// Sets the words in the font's letters inside the field's box, as the movie lays them out: the field's height is
+	/// the letters' size, lines start a margin in and fall by the font's line height, wrapping where the field wraps.
+	/// False, and nothing painted, when the font lacks a letter the words need.
+	/// </summary>
+	bool PaintWords( Font font, TextField text, string words, Affine here, Rgba color, bool solid )
+	{
+		float size = text.Height > 0f ? text.Height : 240f;
+		float scale = size / font.Em;
+
+		int Letter( char c ) => font.Index.TryGetValue( c, out int i ) ? i
+			: font.Index.TryGetValue( char.ToUpperInvariant( c ), out i ) ? i : -1;
+
+		float Advance( char c )
+		{
+			int i = Letter( c );
+			if ( i >= 0 && font.Advances is { } advances && i < advances.Length ) return advances[i] * scale;
+			if ( i >= 0 && font.Glyphs[i] is { } glyph && glyph.FillEdges.Count > 0 && glyph.FillEdges[0].Count > 0 )
+			{
+				float right = 0f;
+				foreach ( var edge in glyph.FillEdges[0] ) right = MathF.Max( right, MathF.Max( edge.X0, edge.X1 ) );
+				return right * scale + size * 0.08f;
+			}
+			return size * 0.3f;
+		}
+
+		foreach ( char c in words )
+			if ( !char.IsWhiteSpace( c ) && Letter( c ) < 0 ) return false;
+
+		// The field keeps two pixels clear inside its edge.
+		const float gutter = 40f;
+		float left = text.MinX + gutter + text.LeftMargin, right = text.MaxX - gutter - text.RightMargin;
+		float room = MathF.Max( 1f, right - left );
+
+		var lines = new List<string>();
+		foreach ( var paragraph in words.Replace( "\r\n", "\n" ).Split( '\n', '\r' ) )
+		{
+			if ( !text.WordWrap ) { lines.Add( paragraph ); continue; }
+
+			var line = new System.Text.StringBuilder();
+			float width = 0f;
+			foreach ( var word in paragraph.Split( ' ' ) )
+			{
+				float wide = 0f;
+				foreach ( char c in word ) wide += Advance( c );
+				float space = line.Length > 0 ? Advance( ' ' ) : 0f;
+				if ( line.Length > 0 && width + space + wide > room )
+				{
+					lines.Add( line.ToString() );
+					line.Clear();
+					width = 0f;
+					space = 0f;
+				}
+				if ( line.Length > 0 ) line.Append( ' ' );
+				line.Append( word );
+				width += space + wide;
+			}
+			lines.Add( line.ToString() );
+		}
+
+		float ascent = font.Ascent > 0f ? font.Ascent * scale : size * 0.8f;
+		float descent = font.Descent > 0f ? font.Descent * scale : size * 0.2f;
+		float step = ascent + descent + MathF.Max( 0f, font.Leading * scale ) + text.Leading;
+		float baseline = text.MinY + gutter + ascent;
+		int align = AlignOf( text );
+
+		for ( int n = 0; n < lines.Count; n++, baseline += step )
+		{
+			string line = lines[n];
+			float width = 0f;
+			foreach ( char c in line ) width += Advance( c );
+
+			float pen = align switch
+			{
+				1 => right - width,
+				2 => left + ( room - width ) * 0.5f,
+				_ => left + ( n == 0 ? text.Indent : 0f ),
+			};
+
+			foreach ( char c in line )
+			{
+				int i = Letter( c );
+				if ( i >= 0 && font.Glyphs[i] is { } glyph && glyph.FillEdges.Count > 0 && glyph.FillEdges[0].Count > 0 )
+				{
+					var place = new Affine { A = scale, D = scale, Tx = pen, Ty = baseline }.Then( here );
+					PaintShape( glyph, place, color, solid );
+				}
+				pen += Advance( c );
+			}
+		}
+
+		return true;
+	}
 
 	/// <summary>Paint a clip of this movie. Set before <see cref="Paint"/>.</summary>
 	public MovieRaster For( GfxFile movie )
@@ -189,6 +339,8 @@ public sealed class MovieRaster
 		}
 
 		string words = plain.ToString().Trim();
+		// A key the game looks up in its text tables shows the words the tables give it.
+		if ( words.StartsWith( '@' ) && GameTexts.Find( words ) is { } found ) return found;
 		if ( words.StartsWith( "@ui_", StringComparison.OrdinalIgnoreCase ) )
 		{
 			words = words[4..];
@@ -305,6 +457,7 @@ public sealed class MovieRaster
 		if ( plain && fill.Kind != FillKind.Solid ) return;
 
 		const int Rows = 4;
+		Grow( _target, left, top, right, bottom );
 		for ( int y = top; y <= bottom; y++ )
 		{
 			Array.Clear( _cover, 0, span );
@@ -357,7 +510,8 @@ public sealed class MovieRaster
 				{
 					float px = x + 0.5f, py = y + 0.5f;
 					float gx = back.A * px + back.C * py + back.Tx, gy = back.B * px + back.D * py + back.Ty;
-					int sx = Math.Clamp( (int)(gx / 20f), 0, bmpW - 1 ), sy2 = Math.Clamp( (int)(gy / 20f), 0, bmpH - 1 );
+					// The fill's matrix takes the picture's own pixels onto the stage, so going back lands on its pixels.
+					int sx = Math.Clamp( (int)gx, 0, bmpW - 1 ), sy2 = Math.Clamp( (int)gy, 0, bmpH - 1 );
 					int bi = (sy2 * bmpW + sx) * 4;
 					color = new Rgba { R = bmpPixels[bi] / 255f, G = bmpPixels[bi + 1] / 255f, B = bmpPixels[bi + 2] / 255f, A = bmpPixels[bi + 3] / 255f };
 				}

@@ -6,7 +6,7 @@ using Sandbox.Mounting;
 namespace CrysisMount.Vehicles;
 
 /// <summary>
-/// A wheeled vehicle of the installed game as something to ask for: its model on the mount's own driving.
+/// A vehicle of the installed game as something to ask for, on wheels or tracks, in the air or on the water: its model on the mount's own driving.
 /// </summary>
 public sealed class VehiclePrefab : ResourceLoader<GameMount>
 {
@@ -14,7 +14,7 @@ public sealed class VehiclePrefab : ResourceLoader<GameMount>
 
 	VehiclePrefab( string file ) => _file = file;
 
-	/// <summary>One for each wheeled vehicle the installed game describes and has the model of.</summary>
+	/// <summary>One for each vehicle the installed game describes and has the model of, that the mount can drive, fly or sail.</summary>
 	public static int AddAll( GameMount mount, MountContext context )
 	{
 		int count = 0;
@@ -42,7 +42,9 @@ public sealed class VehiclePrefab : ResourceLoader<GameMount>
 
 		// The body's size decides how big the solid shape is, how heavy the vehicle is and where its weight sits.
 		var body = Host.LoadWithout( definition.ModelFile, definition.WheelParts.Concat( definition.HiddenParts ).Concat( definition.Dials.Select( x => x.Part ) )
-			.Concat( definition.Seats.Where( x => x.Gunner ).SelectMany( x => new[] { x.TurnPart, x.TipPart } ) ).ToList(), definition.Material );
+			.Concat( definition.Seats.Where( x => x.Gunner ).SelectMany( x => x.TurnParts.Concat( x.TipParts ) ) )
+			.Concat( definition.AnimatedParts )
+			.Distinct( StringComparer.OrdinalIgnoreCase ).ToList(), definition.Material );
 		var bounds = body is not null && body.IsValid() && !body.IsError ? body.Bounds : new BBox( new Vector3( -100f, -40f, 10f ), new Vector3( 100f, 40f, 70f ) );
 
 		float hubs = float.MaxValue, radius = 12f;
@@ -54,7 +56,8 @@ public sealed class VehiclePrefab : ResourceLoader<GameMount>
 			radius = MathF.Max( wheel.Bounds.Size.z * 0.5f, 4f );
 		}
 
-		if ( hubs == float.MaxValue ) hubs = bounds.Mins.z + radius;
+		// What has no wheels rests on the bottom of its body.
+		if ( hubs == float.MaxValue ) hubs = definition.WheelParts.Count == 0 ? bounds.Mins.z : bounds.Mins.z + radius;
 
 		var builder = new PrefabBuilder().WithName( Path )
 			.WithMetadata( "Title", title )
@@ -109,10 +112,20 @@ public sealed class VehiclePrefab : ResourceLoader<GameMount>
 				chair.ExitPoints = new[] { exit };
 				chair.AllowWeapons = false;
 
-				if ( place.Gunner )
+				if ( place.Gunner && place.Driver )
+				{
+					// A tank's driver aims its gun too: they look from above and behind the turret, all the way round.
+					eye.LocalPosition = place.TurnPivot + new Vector3( -170f, 0f, 110f ) - place.At;
+					chair.YawRange = new Vector2( -180f, 180f );
+					chair.PitchRange = new Vector2( -30f, 40f );
+				}
+				else if ( place.Gunner )
 				{
 					// The gunner stands behind the gun and looks along it, and can look all the way round.
 					eye.LocalPosition = place.TipPivot + new Vector3( -22f, 0f, 9f ) - place.At;
+
+					// A gun slung under the belly, as an aircraft's chin gun, is watched from beneath it, clear of the hull.
+					if ( place.TipPivot.z < bounds.Center.z ) eye.LocalPosition = place.TipPivot + new Vector3( 30f, 0f, -35f ) - place.At;
 					chair.SitPose = BaseChair.AnimatorSitPose.Standing;
 					chair.YawRange = new Vector2( -180f, 180f );
 					chair.PitchRange = new Vector2( -55f, 55f );
@@ -122,6 +135,9 @@ public sealed class VehiclePrefab : ResourceLoader<GameMount>
 				{
 					eye.LocalPosition = place.Driver && definition.EyeAt is { } eyes ? eyes - place.At : Vector3.Up * 30f;
 				}
+
+				// Where the game puts the seat's eye, where it says.
+				if ( place.EyeAt is { } seen ) eye.LocalPosition = seen - place.At;
 
 				if ( place.Driver && !vehicle.Seat.IsValid() ) vehicle.Seat = chair;
 				vehicle.Seats.Add( chair );

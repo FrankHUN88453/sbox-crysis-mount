@@ -14,7 +14,7 @@ public sealed partial class ExoSuit
 	public static bool UseGameScreen { get; set; } = true;
 
 	/// <summary>Which frame of the game's mode icons goes with each of the suit's modes, in the order guard, dash, force, veil.</summary>
-	public static int[] ModeFrames { get; set; } = { 0, 1, 2, 3 };
+	public static int[] ModeFrames { get; set; } = { 3, 1, 2, 0 };
 
 	const string ScreenFile = "libs/ui/hud_ammohealthenergysuit.gfx";
 
@@ -95,8 +95,8 @@ public sealed partial class ExoSuit
 		// The game lays its screens out on a stage 1024 wide and 768 high; this one sits in the stage's lower right corner.
 		float scale = Screen.Height / 768f;
 		var stage = new Rect( 800f, 560f, 250f, 180f );
-		var onScreen = new Rect( Screen.Width - ( stage.Width + 6f ) * scale, stage.Top * scale, stage.Width * scale, stage.Height * scale );
-		screen.Draw( camera.Hud, stage, onScreen );
+		var onScreen = new Rect( Screen.Width - ( stage.Width + 6f ) * scale + _hudJolt.x, stage.Top * scale + _hudJolt.y, stage.Width * scale, stage.Height * scale );
+		screen.Draw( camera.Hud, stage, onScreen, 1f - _hudTear * 0.6f );
 		return true;
 	}
 
@@ -135,6 +135,15 @@ public sealed partial class ExoSuit
 			panel.Enabled = false;
 			_putAway.Add( panel );
 		}
+
+		// The game mode's own marks for where a hit came from: the game's readouts show that now.
+		if ( _player.IsValid() )
+			foreach ( var marks in _player.GameObject.Root.Components.GetAll<Component>( FindMode.EnabledInSelfAndDescendants ) )
+			{
+				if ( marks.GetType().Name != "PlayerDamageIndicators" ) continue;
+				marks.Enabled = false;
+				_putAway.Add( marks );
+			}
 	}
 
 	Component _vitals;

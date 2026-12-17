@@ -15,12 +15,18 @@ public sealed class WeaponDefinition
 	public string WorldModel;
 	public string ViewModel;
 
+	/// <summary>The character definition the first person model came from, which lists the parts held on its bones (a barrel, an engine).</summary>
+	public string ViewParts;
+
 	/// <summary>Whether it only strikes, and what the game's files say of the blow: how hard, how far, how long.</summary>
 	public bool Melee;
 	public float MeleeDamage, MeleeRange, MeleeDelay, MeleeDuration, MeleeImpulse;
 	public int ClipSize = 30;
 	public float RoundsPerMinute = 600f;
 	public float Damage = 30f;
+
+	/// <summary>What one shot of it does to the player when a soldier fires it (the game's ai_vs_player_damage); 0 when the files say nothing.</summary>
+	public float AiDamage;
 	public float ReloadTime = 2f;
 	public bool Automatic;
 	public int Pellets = 1;
@@ -45,9 +51,13 @@ public sealed class WeaponDefinition
 		["dsg1"] = "sniper",
 		["gaussrifle"] = "gauss",
 		["tacgun"] = "tac_gun",
+		// The machine guns on a vehicle's mount and beside its cannon sound as the Shi Ten does.
+		["heavymachinegun"] = "shiten",
+		["coaxial"] = "shiten",
 	};
 
-	public static WeaponDefinition Read( GameMount mount, string scriptFile )
+	/// <param name="mounted">A gun fixed to a vehicle: the game keeps many of those without a model of their own, the vehicle's being the gun.</param>
+	public static WeaponDefinition Read( GameMount mount, string scriptFile, bool mounted = false )
 	{
 		var data = mount.ReadFile( scriptFile );
 		if ( data is null ) return null;
@@ -59,22 +69,26 @@ public sealed class WeaponDefinition
 		if ( string.IsNullOrEmpty( name ) ) return null;
 
 		string lower = name.ToLowerInvariant();
-		if ( Skipped.Any( lower.Contains ) ) return null;
+		if ( !mounted && Skipped.Any( lower.Contains ) ) return null;
 
 		var geometry = root.Child( "geometry" );
 		string world = Existing( mount, geometry?.Child( "thirdperson" )?.Get( "name" ) );
 		string view = Existing( mount, geometry?.Child( "firstperson" )?.Get( "name" ) );
-		if ( world is null && view is null ) return null;
+		if ( world is null && view is null && !mounted ) return null;
 
-		// A character definition wraps the skinned model of the same name.
+		// A character definition wraps the skinned model of the same name, and may hold parts on its bones.
+		string parts = null;
 		if ( view is not null && view.EndsWith( ".cdf" ) )
+		{
+			parts = view;
 			view = Existing( mount, view[..^4] + ".chr" ) ?? view;
+		}
 
 		// A weapon that can be carried in pairs lists its off hand model first; the main hand is the one to show.
 		if ( view is not null && view.Contains( "_left_" ) )
 			view = Existing( mount, view.Replace( "_left_", "_right_" ) ) ?? view;
 
-		var definition = new WeaponDefinition { Name = name, WorldModel = world ?? view, ViewModel = view ?? world };
+		var definition = new WeaponDefinition { Name = name, WorldModel = world ?? view ?? "", ViewModel = view ?? world ?? "", ViewParts = parts };
 
 		var modes = root.Child( "firemodes" );
 		if ( modes is null ) return null;
@@ -125,6 +139,7 @@ public sealed class WeaponDefinition
 		definition.ClipSize = (int)Number( fire, "clip_size", 30f );
 		definition.RoundsPerMinute = Math.Clamp( Number( fire, "rate", 600f ), 20f, 2400f );
 		definition.Damage = Number( fire, "damage", 30f );
+		definition.AiDamage = Number( fire, "ai_vs_player_damage", 0f );
 		definition.ReloadTime = Math.Clamp( Number( fire, "reload_time", 2f ), 0.3f, 8f );
 
 		string firstType = first?.Get( "type", "" ) ?? "";
@@ -171,6 +186,7 @@ public sealed class WeaponDefinition
 
 		FindSounds( mount, root, definition );
 		FindAccessories( mount, root, definition );
+		FindSights( mount, root, definition );
 		FindProjectile( mount, fire, definition );
 		return definition;
 	}
@@ -186,13 +202,79 @@ public sealed class WeaponDefinition
 	/// <summary>A quieter shot, for when something is fitted to the muzzle.</summary>
 	public List<string> QuietFireSounds = new();
 
-	/// <summary>Parts the weapon always carries, such as its magazine, as "name|bone|model file".</summary>
+	/// <summary>Parts the weapon always carries, such as its magazine, as "name|attachment|model file|bone".</summary>
 	public List<string> BuiltIn = new();
+
+	/// <summary>
+	/// How the weapon is looked down, from the game's zoom modes: "accessory|zoom stages|near view angle|model at the eye|scope offset".
+	/// The accessory is empty for the weapon's own sights. The near view angle is what the weapon itself is drawn
+	/// with while looked through (0 for the ordinary one); the model at the eye takes a scope's place while it is.
+	/// </summary>
+	public List<string> Sights = new();
+
+	static void FindSights( GameMount mount, XmlNode root, WeaponDefinition definition )
+	{
+		var modes = root.Child( "zoommodes" );
+		if ( modes is null ) return;
+
+		// Which accessory brings which mode, and the model the accessory shows at the eye.
+		var by = new Dictionary<string, (string Accessory, string Eye)>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var accessory in root.Child( "accessories" )?.ChildrenNamed( "accessory" ) ?? Enumerable.Empty<XmlNode>() )
+		{
+			string name = accessory.Get( "name" ), mode = accessory.Get( "zoommode" );
+			if ( string.IsNullOrEmpty( name ) || string.IsNullOrEmpty( mode ) ) continue;
+			var script = mount.ReadFile( $"scripts/entities/items/xml/accessories/{name.ToLowerInvariant()}.xml" );
+			var shape = script is null ? null : XmlNode.Parse( script )?.Child( "geometry" );
+			by[mode] = (name, Existing( mount, shape?.Child( "aux1" )?.Get( "name" ) ) ?? "");
+		}
+		// A weapon's own sight can have a model for the eye from a part it always carries, as the launcher's scope
+		// (its LAWScope) does. The weapon's own extra model is something else: the launcher's is its laser beam.
+		string ownEye = "";
+		foreach ( var carried in root.Child( "accessories" )?.Child( "initialsetup" )?.ChildrenNamed( "accessory" ) ?? Enumerable.Empty<XmlNode>() )
+		{
+			string name = carried.Get( "name" );
+			if ( string.IsNullOrEmpty( name ) ) continue;
+			var script = mount.ReadFile( $"scripts/entities/items/xml/accessories/{name.ToLowerInvariant()}.xml" );
+			if ( Existing( mount, ( script is null ? null : XmlNode.Parse( script )?.Child( "geometry" ) )?.Child( "aux1" )?.Get( "name" ) ) is { } eye ) { ownEye = eye; break; }
+		}
+
+		foreach ( var mode in modes.ChildrenNamed( "zoommode" ) )
+		{
+			string name = mode.Get( "name" ) ?? "";
+			var zoom = mode.Child( "zoom" );
+			if ( zoom is null ) continue;
+			var stages = zoom.Child( "stages" )?.ChildrenNamed( "stage" ).Select( x => x.GetFloat( "value", 1f ) ).Where( x => x > 0f ).ToList() ?? new List<float>();
+			if ( stages.Count == 0 ) stages.Add( 1f );
+			float near = zoom.ParamFloat( "scope_mode", 0f ) > 0f ? zoom.ParamFloat( "scope_nearFov", 0f ) : 0f;
+
+			bool own = !by.TryGetValue( name, out var from );
+			// A mode no accessory brings is the weapon's own, unless the game keeps it switched off.
+			if ( own && mode.Get( "enabled" ) == "0" ) continue;
+			string list = string.Join( ",", stages.Select( x => x.ToString( System.Globalization.CultureInfo.InvariantCulture ) ) );
+			// Where the game puts the scope against the eye while looked through: across, ahead and up, in metres.
+			string offset = zoom.Param( "scope_offset", "" ) ?? "";
+			// What the game blurs while zoomed: the mask (white blurred, black sharp) and how much.
+			string mask = zoom.Param( "blur_mask", "" ) is { Length: > 0 } named ? PakFile.Normalize( named ) : "";
+			float blur = mask.Length > 0 ? zoom.ParamFloat( "blur_amount", 1f ) : 0f;
+			definition.Sights.Add( $"{( own ? "" : from.Accessory )}|{list}|{near.ToString( System.Globalization.CultureInfo.InvariantCulture )}|{( own ? ownEye : from.Eye )}|{offset}|{mask}|{blur.ToString( System.Globalization.CultureInfo.InvariantCulture )}" );
+		}
+	}
 
 	static void FindAccessories( GameMount mount, XmlNode root, WeaponDefinition definition )
 	{
 		var list = root.Child( "accessories" );
 		if ( list is null ) return;
+
+		// The game fits a part to an attachment the weapon's geometry names, and each of those sits on a bone of
+		// the weapon's model. Most share their bone's name; the pistol's, for one, do not.
+		var bones = new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var link in root.Child( "geometry" )?.Child( "boneAttachments" )?.ChildrenNamed( "attachment" ) ?? Enumerable.Empty<XmlNode>() )
+		{
+			string target = link.Get( "target" ), called = link.Get( "name" ), bone = link.Get( "bone" );
+			if ( string.Equals( target, "firstperson", StringComparison.OrdinalIgnoreCase ) && !string.IsNullOrEmpty( called ) && !string.IsNullOrEmpty( bone ) )
+				bones.TryAdd( called, bone.ToLowerInvariant() );
+		}
+		string BoneFor( string helper ) => bones.TryGetValue( helper, out var bone ) ? bone : helper.ToLowerInvariant();
 
 		// What the weapon comes with: its magazine and whatever else it is never seen without.
 		var initial = list.Child( "initialsetup" )?.ChildrenNamed( "accessory" ).Select( x => x.Get( "name" ) ?? "" ).ToList() ?? new List<string>();
@@ -209,7 +291,7 @@ public sealed class WeaponDefinition
 				var own = mount.ReadFile( $"scripts/entities/items/xml/accessories/{name.ToLowerInvariant()}.xml" );
 				var shape = own is null ? null : XmlNode.Parse( own )?.Child( "geometry" );
 				string part = Existing( mount, shape?.Child( "firstperson" )?.Get( "name" ) );
-				if ( part is not null && part.EndsWith( ".cgf" ) ) definition.BuiltIn.Add( $"{name}|{helper.ToLowerInvariant()}|{part}" );
+				if ( part is not null && part.EndsWith( ".cgf" ) ) definition.BuiltIn.Add( $"{name}|{helper.ToLowerInvariant()}|{part}|{BoneFor( helper )}" );
 				continue;
 			}
 			// Entries without a layer are the magazine and loaded shells: parts of the weapon, not something to fit.
@@ -223,20 +305,26 @@ public sealed class WeaponDefinition
 			if ( model is null || !model.EndsWith( ".cgf" ) ) continue;
 
 			// The laser and the lamp share one housing; one entry for the pair is enough.
-			if ( definition.Accessories.Any( x => x.EndsWith( "|" + model ) ) ) continue;
-			definition.Accessories.Add( $"{name}|{helper.ToLowerInvariant()}|{model}" );
+			if ( definition.Accessories.Any( x => x.Contains( "|" + model + "|" ) ) ) continue;
+			definition.Accessories.Add( $"{name}|{helper.ToLowerInvariant()}|{model}|{BoneFor( helper )}" );
 		}
 	}
 
 	/// <summary>What a launcher fires, when it fires something that flies and goes off rather than a bullet.</summary>
 	public string ProjectileModel = "", TrailEffect = "", BlastEffect = "", BlastSound = "";
+	/// <summary>The kind of round it fires, by the game's name for it.</summary>
+	public string AmmoType;
+
 	public float ProjectileSpeed, ProjectileGravity, ProjectileThrust, ProjectileLife = 5f, BlastRadius;
 
 	static void FindProjectile( GameMount mount, Dictionary<string, string> fire, WeaponDefinition definition )
 	{
 		if ( !fire.TryGetValue( "ammo_type", out var ammo ) || string.IsNullOrEmpty( ammo ) ) return;
+		definition.AmmoType = ammo;
 
-		var data = mount.ReadFile( $"scripts/entities/items/xml/ammo/{ammo.ToLowerInvariant()}.xml" );
+		// A vehicle's shells are kept with the vehicles' own ammunition.
+		var data = mount.ReadFile( $"scripts/entities/items/xml/ammo/{ammo.ToLowerInvariant()}.xml" )
+			?? mount.ReadFile( $"scripts/entities/items/xml/ammo/vehicles/{ammo.ToLowerInvariant()}.xml" );
 		var root = data is null ? null : XmlNode.Parse( data );
 		var blast = root?.Child( "explosion" );
 		var physics = root?.Child( "physics" );
@@ -313,6 +401,9 @@ public sealed class WeaponDefinition
 			var reference = action.ChildrenNamed( "sound" ).Select( x => x.Get( "name", "" ) ).FirstOrDefault( x => x.Contains( ':' ) );
 			var parts = reference?.Split( ':' );
 			if ( parts is { Length: >= 2 } ) group = parts[1];
+
+			// A vehicle's gun is filed by the vehicle's name: "vehicle_asian_aaa" sounds from the "asian_aaa" bank.
+			if ( group is not null && group.StartsWith( "vehicle_", StringComparison.OrdinalIgnoreCase ) ) group = group["vehicle_".Length..];
 			break;
 		}
 

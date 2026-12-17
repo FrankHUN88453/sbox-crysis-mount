@@ -26,6 +26,9 @@ public sealed class CgfFile
 	{
 		public string NodeName;
 
+		/// <summary>The name of the node this part hangs from in the model, or null at the top.</summary>
+		public string ParentName;
+
 		/// <summary>Where the part's node sits in the model and how it is turned: what the part turns about when it moves.</summary>
 		public Matrix4x4 World = Matrix4x4.Identity;
 		public Vector3[] Positions;
@@ -46,6 +49,9 @@ public sealed class CgfFile
 		public string Name;
 		public Vector3 Position;
 		public Matrix4x4 Transform;
+
+		/// <summary>The name of the node this helper hangs from in the model, or null at the top.</summary>
+		public string ParentName;
 	}
 
 	const uint ChunkMesh = 0xCCCC0000;
@@ -311,7 +317,7 @@ public sealed class CgfFile
 			if ( obj.Type == ChunkHelper )
 			{
 				var world = World( node );
-				Helpers.Add( new Helper { Name = node.Name, Position = world.Translation, Transform = world } );
+				Helpers.Add( new Helper { Name = node.Name, Position = world.Translation, Transform = world, ParentName = byId.TryGetValue( node.ParentId, out var above ) ? above.Name : null } );
 				continue;
 			}
 
@@ -322,6 +328,7 @@ public sealed class CgfFile
 			if ( part is null ) continue;
 
 			part.NodeName = node.Name;
+			part.ParentName = byId.TryGetValue( node.ParentId, out var hangsFrom ) ? hangsFrom.Name : null;
 			part.World = World( node );
 			placed.Add( (part, part.World) );
 			Parts.Add( part );

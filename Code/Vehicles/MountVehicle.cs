@@ -78,6 +78,7 @@ public sealed partial class MountVehicle : Component
 		StopSounds();
 		RemoveTurretExtras();
 		RemoveDamageExtras();
+		RemoveLamps();
 		if ( _shown.IsValid() ) _shown.Destroy();
 	}
 
@@ -98,10 +99,15 @@ public sealed partial class MountVehicle : Component
 		_shown.Flags |= GameObjectFlags.NotSaved;
 
 		var left = _definition.WheelParts.Concat( _definition.HiddenParts ).Concat( _definition.Dials.Select( x => x.Part ) )
-			.Concat( _definition.Seats.Where( x => x.Gunner ).SelectMany( x => new[] { x.TurnPart, x.TipPart } ) ).ToList();
+			.Concat( _definition.Seats.Where( x => x.Gunner ).SelectMany( x => x.TurnParts.Concat( x.TipParts ) ) )
+			.Concat( _definition.AnimatedParts )
+			.Distinct( StringComparer.OrdinalIgnoreCase ).ToList();
 		var body = mount.LoadWithout( _definition.ModelFile, left, _definition.Material );
 		if ( body is not null && body.IsValid() && !body.IsError )
+		{
 			new GameObject( _shown, true, "Body" ).AddComponent<ModelRenderer>().Model = body;
+			_bodyBox = body.Bounds;
+		}
 
 		foreach ( var part in _definition.WheelParts )
 		{
@@ -119,7 +125,23 @@ public sealed partial class MountVehicle : Component
 			_wheels.Add( new Wheel { Pivot = pivot, Rest = centre, Radius = MathF.Max( model.Bounds.Size.z * 0.5f, 4f ) } );
 		}
 
-		BuildTurret( mount );
+		BuildTurrets( mount );
+		BuildMotions( mount );
+		BuildLamps();
+
+		// The tracks, models of their own that lie along the vehicle as the game made them.
+		float trackBottom = float.MaxValue;
+		foreach ( var tread in _definition.TreadFiles )
+		{
+			// Shown as the mesh lies in the file: on its bones the game moves it with the wheels, which here stay put.
+			var model = mount.LoadWithout( tread, Array.Empty<string>() );
+			if ( model is null || !model.IsValid() || model.IsError ) continue;
+			var drawn = new GameObject( _shown, true, "Track " + System.IO.Path.GetFileNameWithoutExtension( tread ) );
+			var shownTrack = drawn.AddComponent<ModelRenderer>();
+			shownTrack.Model = model;
+			_treads.Add( shownTrack );
+			trackBottom = MathF.Min( trackBottom, model.Bounds.Mins.z );
+		}
 
 		// The needles of the dashboard, each hung where it turns.
 		foreach ( var dial in _definition.Dials )
@@ -137,6 +159,22 @@ public sealed partial class MountVehicle : Component
 
 		if ( _wheels.Count == 0 ) return;
 
+		// A tracked vehicle rides on its tracks, which run beneath the wheels: each wheel reaches down to the track's
+		// underside, so the track and not the wheel meets the ground. It turns by driving its tracks apart; no wheel steers.
+		if ( _definition.Tracked )
+		{
+			if ( trackBottom < float.MaxValue )
+			{
+				foreach ( var wheel in _wheels )
+				{
+					float under = wheel.Rest.z - wheel.Radius - trackBottom;
+					if ( under > 0f && under < 40f ) wheel.Radius += under;
+				}
+			}
+
+			return;
+		}
+
 		// The wheels ahead of the middle steer.
 		float middle = ( _wheels.Max( x => x.Rest.x ) + _wheels.Min( x => x.Rest.x ) ) * 0.5f;
 		foreach ( var wheel in _wheels ) wheel.Steers = wheel.Rest.x > middle + 4f;
@@ -144,7 +182,14 @@ public sealed partial class MountVehicle : Component
 
 	protected override void OnFixedUpdate()
 	{
-		if ( !_body.IsValid() || _wheels.Count == 0 || _definition is null ) return;
+		if ( !_body.IsValid() || _definition is null ) return;
+		if ( _definition.Moves != VehicleDefinition.Movement.Ground )
+		{
+			MoveOffGround();
+			return;
+		}
+
+		if ( _wheels.Count == 0 ) return;
 
 		var driver = Seat.IsValid() ? Seat.GetOccupant() : null;
 		bool mine = driver.IsValid() && !driver.IsProxy;
@@ -186,7 +231,7 @@ public sealed partial class MountVehicle : Component
 
 		_gas = gas;
 		Running = mine || Remote is not null;
-		if ( mine && Input.Pressed( "attack1" ) ) Horn();
+		if ( mine && Input.Pressed( "attack1" ) && !DriverAims ) Horn();
 
 		var rotation = WorldRotation;
 		Vector3 up = rotation.Up, forward = rotation.Forward;
@@ -194,7 +239,7 @@ public sealed partial class MountVehicle : Component
 
 		// Less lock the faster it goes, so it stays on the road at speed.
 		float fast = Math.Clamp( MathF.Abs( Speed ) / MathF.Max( _definition.TopSpeed, 1f ), 0f, 1f );
-		float wanted = turn * ( 34f - 22f * fast );
+		float wanted = _definition.Tracked ? 0f : turn * ( 34f - 22f * fast );
 		_steer += Math.Clamp( wanted - _steer, -140f * Time.Delta, 140f * Time.Delta );
 
 		float mass = _body.Mass;
@@ -231,6 +276,9 @@ public sealed partial class MountVehicle : Component
 			var at = hit.HitPosition;
 			var moving = _body.GetVelocityAtPoint( at );
 
+			// A track slides sideways as the vehicle turns on the spot; only how the whole of it moves is held.
+			var held_ = _definition.Tracked ? _body.Velocity : moving;
+
 			float load = MathF.Max( stiff * wheel.Sunk - damp * Vector3.Dot( moving, up ), 0f );
 			_body.ApplyForceAt( at, hit.Normal * load );
 
@@ -238,7 +286,7 @@ public sealed partial class MountVehicle : Component
 			var heading = wheel.Steers ? rotation * Rotation.FromYaw( _steer ) : rotation;
 			var along = ( heading.Forward - hit.Normal * Vector3.Dot( heading.Forward, hit.Normal ) ).Normal;
 			var across = Vector3.Cross( hit.Normal, along ).Normal;
-			float rolling = Vector3.Dot( moving, along ), sliding = Vector3.Dot( moving, across );
+			float rolling = Vector3.Dot( held_, along ), sliding = Vector3.Dot( held_, across );
 
 			float push = 0f;
 			bool against = gas != 0f && MathF.Sign( gas ) != MathF.Sign( rolling ) && MathF.Abs( rolling ) > 40f;
@@ -268,11 +316,24 @@ public sealed partial class MountVehicle : Component
 			// Pushed at the hub rather than at the road, so that turning does not tip the body over.
 			_body.ApplyForceAt( at + up * wheel.Radius * 0.75f, held );
 		}
+
+		// Driving the tracks apart turns it about its middle, slower the faster it goes; let go, it stops turning.
+		if ( _definition.Tracked && _wheels.Any( x => x.Grounded ) )
+		{
+			float spinning = Vector3.Dot( _body.AngularVelocity, up );
+			float rate = turn * MathF.PI / 180f * ( 50f - 20f * fast ) * ( gas < -0.1f ? -1f : 1f );
+			var change = up * ( rate - spinning ) * Math.Clamp( Time.Delta * 6f, 0f, 1f );
+			_body.AngularVelocity += change;
+		}
 	}
 
 	protected override void OnUpdate()
 	{
-		if ( _wheels.Count == 0 || _definition is null ) return;
+		if ( _definition is null ) return;
+		UpdateTreads();
+		UpdateMotions();
+		UpdateLamps();
+		UpdateOccupants();
 
 		var forward = WorldRotation.Forward;
 		float speed = _body.IsValid() ? Vector3.Dot( _body.Velocity, forward ) : 0f;
@@ -308,7 +369,8 @@ public sealed partial class MountVehicle : Component
 			wheel.Spin += speed / wheel.Radius * Time.Delta * ( 180f / MathF.PI );
 			wheel.Spin %= 360f;
 
-			var place = wheel.Rest + Vector3.Up * ( sunk - travel * 0.5f );
+			// The wheels of a tracked vehicle stay inside the track, which does not give with them.
+			var place = _definition.Tracked ? wheel.Rest : wheel.Rest + Vector3.Up * ( sunk - travel * 0.5f );
 			wheel.Pivot.LocalPosition = wheel.Pivot.LocalPosition.LerpTo( place, Math.Clamp( Time.Delta * 18f, 0f, 1f ) );
 			wheel.Pivot.LocalRotation = Rotation.FromYaw( wheel.Steers ? _steer : 0f ) * Rotation.FromPitch( wheel.Spin );
 		}

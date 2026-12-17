@@ -162,8 +162,10 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 		if ( IsVeiled != _wasVeiled )
 		{
 			_wasVeiled = IsVeiled;
+			_veiledAt = 0;
 			SetVeilLook( _wasVeiled );
 		}
+		if ( _wasVeiled ) CloakLook.Feed( _veiledAt );
 
 		if ( IsProxy ) return;
 
@@ -173,6 +175,7 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 		Simulate();
 		Heal();
 		DrawModeEffects();
+		DrawHitEdges();
 		if ( !DrawGameScreen() ) DrawDisplay();
 		UpdateQuickMenu();
 	}
@@ -239,21 +242,23 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 		_speedsStored = false;
 	}
 
+	TimeSince _veiledAt;
+
+	/// <summary>The wearer and everything on them drawn with the game's cloak, or given back their own look.</summary>
 	void SetVeilLook( bool veiled )
 	{
-		var tint = veiled ? Color.White.WithAlpha( 0.08f ) : Color.White;
-		foreach ( var renderer in GameObject.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) )
-		{
-			renderer.Tint = tint;
-			renderer.RenderType = veiled ? ModelRenderer.ShadowRenderType.Off : ModelRenderer.ShadowRenderType.On;
-		}
+		var wearer = _player.IsValid() ? _player.GameObject : GameObject;
+		CloakLook.Set( wearer, veiled );
+		if ( veiled ) CloakLook.Feed( 0f );
 	}
 
 	void IDamageable.IEvents.OnDamaging( IDamageable.DamageEvent e )
 	{
 		if ( e.Victim != GameObject && !( e.Victim.IsValid() && e.Victim.IsDescendant( GameObject ) ) ) return;
+		Weapons.MountedWeapon.SettleAiDamage( e );
 		if ( e.Cancelled || e.AcceptedDamage <= 0f ) return;
-		Hurt();
+		var hit = e.DamageInfo;
+		Hurt( hit is null ? Vector3.Zero : hit.Origin != Vector3.Zero ? hit.Origin : hit.Position );
 
 		// Guard stops everything it has energy for; the other modes only take the edge off.
 		float share = Mode == SuitMode.Guard ? 1f : 0.3f;
@@ -266,9 +271,10 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 
 	/// <summary>The wearer was hurt: healing waits, and the veil pays for being hit, as the game's settings say.</summary>
 	[Rpc.Owner]
-	void Hurt()
+	void Hurt( Vector3 from )
 	{
 		_sinceHurt = 0f;
+		ShowHitFrom( from );
 		if ( !IsVeiled ) return;
 		Spend( VeilHitCost );
 		PlaySound( "interface/interface_combined/hud_cloak_feedback", 0.8f );
@@ -279,6 +285,8 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 	{
 		Spend( absorbed );
 		_sinceHit = 0f;
+		// The game plays its armour hit only while the armour mode soaks it up.
+		if ( Mode == SuitMode.Guard ) PlayArmourHit();
 		PlaySound( $"interface/interface_combined/suit_bullet_impact_0{Random.Shared.Next( 1, 4 )}", 0.8f );
 	}
 

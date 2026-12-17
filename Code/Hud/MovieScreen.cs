@@ -34,6 +34,7 @@ public sealed class MovieScreen
 	Texture _texture;
 	bool _stale = true;
 	float _owed;
+	RealTimeSince _sinceStep;
 	RealTimeSince _sincePaint = 10f;
 
 	/// <summary>Open a movie by its path in the game's files. Null when the game has no such file or it can't be read.</summary>
@@ -47,6 +48,32 @@ public sealed class MovieScreen
 			var data = mount.ReadFile( file );
 			var movie = data is null ? null : GfxFile.Read( data );
 			if ( movie is null || movie.Root.Frames.Count == 0 ) return null;
+
+			// Pictures the movie keeps outside itself are the game's own textures beside the movie, under the same
+			// name with the game's texture ending in place of the one they were drawn in.
+			string folder = System.IO.Path.GetDirectoryName( file )?.Replace( '\\', '/' ) ?? "";
+			foreach ( var image in movie.Images.Values )
+			{
+				if ( image.Rgba is not null || string.IsNullOrEmpty( image.File ) ) continue;
+				var name = System.IO.Path.ChangeExtension( image.File.Replace( '\\', '/' ), ".dds" );
+				var rgba = mount.ReadPicture( string.IsNullOrEmpty( folder ) ? name : $"{folder}/{name}", out int width, out int height );
+				if ( rgba is null ) continue;
+				// The movie places the picture at the size it was drawn in; a texture of another size is fitted to it.
+				int wide = image.Width > 0 ? image.Width : width, high = image.Height > 0 ? image.Height : height;
+				if ( wide != width || high != height )
+				{
+					var fitted = new byte[wide * high * 4];
+					for ( int y = 0; y < high; y++ )
+						for ( int x = 0; x < wide; x++ )
+							Array.Copy( rgba, ( ( y * height / high ) * width + x * width / wide ) * 4, fitted, ( y * wide + x ) * 4, 4 );
+					rgba = fitted;
+				}
+				image.Rgba = rgba;
+				image.Width = wide;
+				image.Height = high;
+			}
+			// Its words are set in the game's own letters, from the movie or the font movies it takes them from.
+			MovieFonts.Resolve( movie, file );
 			return new MovieScreen { Movie = movie, Root = new MovieClip( movie, movie.Root ) };
 		}
 		catch ( Exception e )
@@ -74,8 +101,12 @@ public sealed class MovieScreen
 			_stale = true;
 		}
 
-		_owed += Time.Delta * MathF.Max( Movie.FrameRate, 1f );
-		int steps = Math.Min( (int)_owed, 4 );
+		// The movie keeps its own pace by the clock, however often it is drawn: a slow frame is caught up on rather
+		// than played slowly. A screen that wasn't drawn for a while picks up where it was left.
+		float since = _sinceStep;
+		_sinceStep = 0f;
+		_owed += ( since > 0.25f ? 1f / 60f : since ) * MathF.Max( Movie.FrameRate, 1f );
+		int steps = Math.Min( (int)_owed, 12 );
 		_owed -= (int)_owed;
 		for ( int i = 0; i < steps && !Still; i++ )
 			if ( Root.Step() ) _stale = true;
@@ -123,7 +154,9 @@ public sealed class MovieScreen
 			var box = new Rect( screen.Left + text.X / fine + margin, screen.Top + text.Y / fine + margin, MathF.Max( 1f, text.Width / fine - margin * 2f ), MathF.Max( 1f, text.Height / fine - margin * 2f ) );
 			var flags = ( text.Align == 1 ? TextFlag.Right : text.Align == 2 ? TextFlag.CenterHorizontally : TextFlag.Left ) | TextFlag.Top;
 			var color = new Color( text.Color.R, text.Color.G, text.Color.B, text.Color.A * opacity );
-			hud.DrawText( text.Text, MathF.Max( 6f, text.Size / fine * 0.92f ), color, box, flags );
+			// Letters the game's files don't keep it takes from the system by the font's name, as is done here.
+			var scope = new TextRendering.Scope( text.Text, color, MathF.Max( 6f, text.Size / fine * 0.92f ), text.Font ?? "Arial", text.Bold ? 700 : 400 );
+			hud.DrawText( scope, box, flags );
 		}
 	}
 }

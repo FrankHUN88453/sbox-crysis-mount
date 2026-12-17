@@ -25,6 +25,12 @@ public sealed class EffectLayer
 {
 	public string Name;
 	public bool Enabled = true;
+	/// <summary>Shown only under water (the bubbles of a blast in the sea); the game leaves it out in the air.</summary>
+	public bool OnlyUnderwater;
+	/// <summary>Made where its parent's particles land (a splash, a spreading slick), not where the effect starts.</summary>
+	public bool OnLanding;
+	/// <summary>Laid flat on the ground where it lands, as a pool of oil.</summary>
+	public bool OnGround;
 	public bool Continuous;
 	public bool Additive;
 	public bool Relative;
@@ -84,6 +90,11 @@ public sealed class EffectLibrary
 		{
 			layer.Enabled = p.Get( "Enabled", "true" ) != "false";
 			layer.Continuous = p.Get( "Continuous" ) == "true";
+			layer.OnLanding = p.Get( "SecondGeneration" ) == "true" && p.Get( "SpawnOnParentCollision" ) == "true";
+			layer.OnGround = string.Equals( p.Get( "Facing" ), "Terrain", StringComparison.OrdinalIgnoreCase );
+			// Rings laid on the water's surface ("Facing" water) need water there too.
+			layer.OnlyUnderwater = string.Equals( p.Get( "VisibleUnderwater" ), "If_True", StringComparison.OrdinalIgnoreCase )
+				|| string.Equals( p.Get( "Facing" ), "Water", StringComparison.OrdinalIgnoreCase );
 			layer.Additive = string.Equals( p.Get( "BlendType" ), "Additive", StringComparison.OrdinalIgnoreCase );
 			layer.Relative = p.Get( "MoveRelEmitter" ) == "true";
 			layer.Count = Number( First( p.Get( "Count" ) ), 1f );

@@ -30,6 +30,8 @@ public sealed class Breakable : Component, Component.IDamageable
 	[Property] public float BlastRadius { get; set; } = 330f;
 	[Property] public float BlastDamage { get; set; } = 160f;
 	[Property] public string BlastEffect { get; set; } = "explosions.barrel.explode";
+	/// <summary>The game's decal material for the scorch the blast leaves on the ground.</summary>
+	[Property] public string BlastDecal { get; set; } = "";
 
 	/// <summary>How long it burns between being finished and going off, and what the burning looks like.</summary>
 	[Property] public float Fuse { get; set; }
@@ -141,9 +143,23 @@ public sealed class Breakable : Component, Component.IDamageable
 			GameObject.Enabled = false;
 			Weapons.MountedRocket.Detonate( Scene, centre, Vector3.Up, BlastRadius, BlastDamage, attacker, null,
 				BlastEffect, $"mount://{GameMount.MountIdent}/sounds/physics/physics_explosions_missiles/missile_explo_close_01.vsnd" );
+
+			// The scorch on whatever it stood on.
+			if ( !string.IsNullOrEmpty( BlastDecal ) )
+			{
+				var ground = Scene.Trace.Ray( centre, centre + Vector3.Down * 200f ).IgnoreGameObjectHierarchy( GameObject ).IgnoreDynamic().Run();
+				if ( ground.Hit ) Scorch( BlastDecal, ground.HitPosition, ground.Normal, MathF.Min( BlastRadius / GameMount.Scale * 0.5f, 5f ) );
+			}
 		}
 
 		GameObject.Destroy();
+	}
+
+	[Rpc.Broadcast]
+	static void Scorch( string material, Vector3 at, Vector3 normal, float metres )
+	{
+		if ( Application.IsDedicatedServer ) return;
+		Effects.MaterialEffects.PlaceMark( material, at, normal, metres, 0f );
 	}
 
 	/// <summary>Every player sees the pieces fall for themselves; they are scenery from then on, not shared objects.</summary>

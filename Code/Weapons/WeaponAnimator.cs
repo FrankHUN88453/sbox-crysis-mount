@@ -67,7 +67,8 @@ public sealed class WeaponAnimator : Component
 	/// <summary>Play the named animation once; nothing happens when the name is null.</summary>
 	public void PlayNamed( float rate, string name )
 	{
-		if ( name is null || !Renderer.IsValid() || Renderer.Sequence is null ) return;
+		// A renderer that is switched off has no animation to set.
+		if ( name is null || !Renderer.IsValid() || !Renderer.Active || Renderer.Sequence is null ) return;
 
 		_current = name;
 		_oneShot = true;
@@ -111,6 +112,19 @@ public sealed class WeaponAnimator : Component
 		Renderer.Sequence.PlaybackRate = 1f;
 	}
 
+	/// <summary>How long the named animation runs at its own pace, in seconds; 0 when there is none.</summary>
+	public float LengthOf( string name )
+	{
+		if ( name is null || !Renderer.IsValid() || Renderer.Sequence is null ) return 0f;
+		string was = Renderer.Sequence.Name;
+		float time = Renderer.Sequence.Time;
+		Renderer.Sequence.Name = name;
+		float length = Renderer.Sequence.Duration;
+		Renderer.Sequence.Name = was;
+		Renderer.Sequence.Time = time;
+		return length;
+	}
+
 	/// <summary>
 	/// Play an animation once from its start. With a duration, it is sped up or slowed to take that long.
 	/// Returns how long it will run, or 0 if the model has no such animation.
@@ -138,7 +152,7 @@ public sealed class WeaponAnimator : Component
 
 	protected override void OnUpdate()
 	{
-		if ( !Renderer.IsValid() || Renderer.Sequence is null ) return;
+		if ( !Renderer.IsValid() || !Renderer.Active || Renderer.Sequence is null ) return;
 
 		if ( _draw )
 		{

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Sandbox;
 
 namespace CrysisMount.Weapons;
@@ -60,10 +61,25 @@ public sealed partial class MountedWeapon : BaseCombatWeapon
 		}
 	}
 
+	bool _cloaked;
+
+	/// <summary>A weapon in the hands of a cloaked suit is cloaked with it, view model, arms and all.</summary>
+	void UpdateCloak()
+	{
+		var suit = Owner.IsValid() && Inventory.IsValid() ? Suit.ExoSuit.Of( Owner.GameObject ) : null;
+		bool cloaked = suit.IsValid() && suit.IsVeiled;
+		if ( !cloaked && !_cloaked ) return;
+		_cloaked = cloaked;
+		// Asked each frame while cloaked: the view model is made afresh when the weapon is taken out.
+		Suit.CloakLook.Set( GameObject, cloaked );
+		if ( ViewModel.IsValid() ) Suit.CloakLook.Set( ViewModel, cloaked );
+	}
+
 	protected override void OnDestroy()
 	{
 		ClearFitted();
 		ClearEffects();
+		if ( _blur.IsValid() ) _blur.Enabled = false;
 		base.OnDestroy();
 	}
 
@@ -78,13 +94,71 @@ public sealed partial class MountedWeapon : BaseCombatWeapon
 		Play( DrySound, 0.8f, 1f );
 	}
 
+	/// <summary>
+	/// Weapons the game loads a round at a time (the shotgun): its item script has a "begin" animation, one for each
+	/// round put in and one to finish, with or without working the pump. They are played at their own pace, and
+	/// the rounds go in as fast as those animations put them in.
+	/// </summary>
+	bool _shellByShell, _shellsLooked, _reloadFromEmpty, _shellReloading;
+	string _reloadBegin, _reloadShell, _reloadEndPump, _reloadEnd;
+
+	void LookForShellReload()
+	{
+		if ( _shellsLooked || !Animator.IsValid() || !Animator.Resting ) return;
+		_shellsLooked = true;
+
+		_reloadBegin = Animator.Find( "pre_reload" );
+		_reloadShell = Animator.Find( "reload_loop" );
+		if ( _reloadBegin is null || _reloadShell is null ) return;
+		_reloadEnd = Animator.Find( "post_reload_01", "post_reload" );
+		_reloadEndPump = Animator.Find( "post_reload_02" ) ?? _reloadEnd;
+
+		float begin = Animator.LengthOf( _reloadBegin ), shell = Animator.LengthOf( _reloadShell );
+		if ( shell <= 0.05f ) return;
+		_shellByShell = true;
+		IncrementalReloading = true;
+		ReloadStartTime = MathF.Max( begin, 0.05f );
+		ReloadTime = shell;
+		FirstShellReloadTime = 0f;
+	}
+
+	/// <summary>The reload sound that goes with putting one round in.</summary>
+	string ShellSound => ReloadSounds.FirstOrDefault( x => x.Contains( "insert" ) || x.Contains( "shell" ) ) ?? ReloadSounds.FirstOrDefault();
+
+	protected override void OnReloadInserted()
+	{
+		base.OnReloadInserted();
+		if ( !_shellByShell ) return;
+		Animator?.PlayNamed( 1f, _reloadShell );
+		if ( ShellSound is { } sound ) Play( sound, 0.9f, 1f );
+	}
+
+	protected override void OnReloadFinished()
+	{
+		base.OnReloadFinished();
+		if ( !_shellByShell || !_shellReloading ) return;
+		_shellReloading = false;
+		Animator?.PlayNamed( 1f, _reloadFromEmpty ? _reloadEndPump : _reloadEnd );
+		if ( _reloadFromEmpty && ReloadSounds.FirstOrDefault( x => x.Contains( "pump" ) ) is { } pump ) Play( pump, 0.9f, 1f );
+	}
+
 	protected override void OnReloadStarted()
 	{
 		base.OnReloadStarted();
 
-		// The game plays these one after another from its reload animation; spread them over the reload instead.
 		_queued.Clear();
 		_sinceReload = 0;
+		if ( _shellByShell )
+		{
+			// Told once by the host and once more as the reload shows up on every peer: only the first begins it.
+			if ( _shellReloading ) return;
+			_shellReloading = true;
+			_reloadFromEmpty = Clip1 <= 0;
+			Animator?.PlayNamed( 1f, _reloadBegin );
+			return;
+		}
+
+		// The game plays these one after another from its reload animation; spread them over the reload instead.
 		Animator?.Play( 1f, ReloadTime, "reload_chamber_full", "reload" );
 		int count = ReloadSounds.Count;
 		for ( int i = 0; i < count; i++ )
@@ -116,6 +190,8 @@ public sealed partial class MountedWeapon : BaseCombatWeapon
 		UpdateFitting();
 		UpdateMelee();
 		UpdateEffects();
+		UpdateCloak();
+		LookForShellReload();
 
 		while ( _queued.Count > 0 && _sinceReload >= _queued[0].Time )
 		{
@@ -161,6 +237,7 @@ public sealed partial class MountedWeapon : BaseCombatWeapon
 
 		ViewModel.WorldPosition = view.Position + view.Rotation * offset;
 		ViewModel.WorldRotation = rotation;
+		DrawScopeAtEye( camera, view );
 	}
 
 	/// <summary>The view model's animator, when the model came with the game's animations.</summary>

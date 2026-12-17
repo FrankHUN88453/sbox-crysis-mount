@@ -121,10 +121,37 @@ public static class EffectPlayer
 		foreach ( var child in layer.Children ) Preload( mount, child );
 	}
 
+	/// <summary>
+	/// The pool an effect leaves where what it pours lands: the picture and size (metres) of its first live layer
+	/// laid on the ground there, or null when it leaves none.
+	/// </summary>
+	public static (Texture Picture, float Size, float Life, Color Tint)? Landing( string name )
+	{
+		var mount = GameMount.Current;
+		var effect = mount?.FindEffect( name );
+		return effect is null ? null : Landing( mount, effect, false );
+	}
+
+	static (Texture Picture, float Size, float Life, Color Tint)? Landing( GameMount mount, EffectLayer layer, bool under )
+	{
+		if ( layer.OnlyUnderwater ) return null;
+		if ( under && layer.OnLanding && layer.OnGround && layer.Enabled && layer.Texture is not null
+			&& mount.LoadTiles( layer.Texture, 1, 1 ) is { Length: > 0 } tiles && tiles[0] is not null )
+			return (tiles[0], layer.Size.Base, layer.Life.Base, layer.Tint);
+		// Only under a layer that is itself drawn: a switched-off pour leaves no pool.
+		foreach ( var child in layer.Children )
+			if ( Landing( mount, child, layer.Draws ) is { } found ) return found;
+		return null;
+	}
+
 	static void Build( GameMount mount, EffectLayer layer, GameObject parent, bool overlay, float scale, float longest, ref float life )
 	{
 		// A layer switched off draws nothing itself, but the layers under it stand or fall by their own switch:
 		// many effects are a switched-off holder with live layers inside.
+		// What the game shows only under water, with all that hangs under it, is left out: effects here play in the air.
+		if ( layer.OnlyUnderwater ) return;
+		// What is made where the particles land is not made at the start; see Landing.
+		if ( layer.OnLanding ) return;
 		if ( layer.Draws ) Add( mount, layer, parent, overlay, scale, longest, ref life );
 		foreach ( var child in layer.Children ) Build( mount, child, parent, overlay, scale, longest, ref life );
 	}

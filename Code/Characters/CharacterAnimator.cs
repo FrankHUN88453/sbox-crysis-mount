@@ -87,11 +87,17 @@ public sealed class CharacterAnimator : Component
 
 		string suffix = "";
 		bool alert = false;
+		string reload = null;
 		if ( npc is BaseCombatNpc soldier )
 		{
 			suffix = !soldier.Weapon.IsValid() ? "_nw"
 				: soldier.Weapon is Weapons.MountedWeapon { HoldType: WeaponHolds.Pistol } ? "_pistol" : "";
 			alert = soldier.ActiveSchedule?.Priority >= SchedulePriorities.Combat;
+
+			// Reloading, as the game's soldiers do it: the shotgun a shell at a time, the rest a whole clip.
+			if ( soldier.Weapon is BaseCombatWeapon { IsReloading: true } held )
+				reload = held is Weapons.MountedWeapon { HoldType: WeaponHolds.Shotgun } && Has( "reload_shotgun" ) ? "reload_shotgun"
+					: Has( "reload" + suffix ) ? "reload" + suffix : null;
 		}
 
 		string gait = speed < StandBelow ? (alert && suffix == "" ? "aim" : "idle") : speed < RunAbove ? "walk" : "run";
@@ -103,6 +109,9 @@ public sealed class CharacterAnimator : Component
 		if ( gait is "walk" or "run" && name is not null )
 			rate = Math.Clamp( speed / Pace( name, gait == "walk" ? WalkPace : RunPace ), 0.5f, 2f );
 
+		// The reload moves only the arms: the legs stand meanwhile, as the game's soldiers stand to reload.
+		if ( reload is not null && speed < RunAbove ) { name = reload; rate = 1f; }
+
 		if ( _once is not null )
 		{
 			if ( _onceEnds ) _once = null;
@@ -113,7 +122,7 @@ public sealed class CharacterAnimator : Component
 		{
 			_playing = name;
 			Renderer.Sequence.Name = name;
-			Renderer.Sequence.Looping = name != _once;
+			Renderer.Sequence.Looping = name != _once && name is not ("reload" or "reload_pistol");
 			Renderer.Sequence.Blending = true;
 		}
 

@@ -114,6 +114,7 @@ public sealed class GameMount : BaseGameMount
 			context.AddError( $"Couldn't open the spoken lines: {e.Message}" );
 		}
 
+		OpenEnginePictures();
 		OpenTexts();
 
 		if ( _files.Count == 0 ) return Task.CompletedTask;
@@ -194,11 +195,12 @@ public sealed class GameMount : BaseGameMount
 		Suit.SuitPrefab.Add( context );
 		int supplies = Items.SupplyPrefab.AddAll( this, context );
 		int vehicles = Vehicles.VehiclePrefab.AddAll( this, context );
+		int props = Levels.PropPrefab.AddAll( this, context );
 		int levels = Levels.LevelPrefab.AddAll( this, context );
 		Levels.LevelScene.AddAll( this, context );
 		int npcs = Characters.NpcPrefab.AddAll( this, context );
 
-		Log.Info( $"Crysis: {models} models, {textures} textures, {sounds} sounds, {weapons} weapons, {supplies} supplies, {vehicles} vehicles, {levels} levels, {npcs} characters" );
+		Log.Info( $"Crysis: {models} models, {textures} textures, {sounds} sounds, {weapons} weapons, {supplies} supplies, {vehicles} vehicles, {props} props, {levels} levels, {npcs} characters" );
 		IsMounted = true;
 		return Task.CompletedTask;
 	}
@@ -247,6 +249,7 @@ public sealed class GameMount : BaseGameMount
 		_materialFiles.Clear();
 		_banks.Clear();
 		_fallback = null;
+		_cloak = _cloakScreen = null;
 		_flatNormal = _rough = _black = null;
 		if ( Current == this ) Current = null;
 	}
@@ -332,7 +335,26 @@ public sealed class GameMount : BaseGameMount
 			catch { }
 		}
 
+		OpenEnginePictures();
 		OpenTexts();
+	}
+
+	/// <summary>The engine's own pictures under Engine/: the suit's weave of cells, its noise and its palettes.</summary>
+	void OpenEnginePictures()
+	{
+		const string path = "/Engine/engine.pak";
+		if ( !_fileSystem.FileExists( path ) ) return;
+		try
+		{
+			var pak = new PakFile( "engine", _fileSystem.OpenRead( path, FileMode.Open ) );
+			_paks.Add( pak );
+			foreach ( var entry in pak.Entries )
+				if ( entry.Name.StartsWith( "shaders/engineassets/" ) && !_files.ContainsKey( entry.Name ) ) _files[entry.Name] = entry;
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't open the engine's pictures: {e.Message}" );
+		}
 	}
 
 	/// <summary>Every file of a kind with these words somewhere in its path, wherever it lies.</summary>
@@ -474,6 +496,18 @@ public sealed class GameMount : BaseGameMount
 		return library?.Find( name[( dot + 1 )..] );
 	}
 
+	/// <summary>The colours of one of the game's pictures (a .dds file, whole or split), four bytes a pixel. Null when there is none.</summary>
+	public byte[] ReadPicture( string dds, out int width, out int height )
+	{
+		width = height = 0;
+		try { return DecodePixels( PakFile.Normalize( dds ), false, out width, out height ); }
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't decode {dds}: {e.Message}" );
+			return null;
+		}
+	}
+
 	byte[] DecodePixels( string dds, bool normalMap, out int width, out int height )
 	{
 		width = height = 0;
@@ -541,6 +575,36 @@ public sealed class GameMount : BaseGameMount
 		if ( dot > name.LastIndexOf( '/' ) ) name = name[..dot];
 		name += ".dds";
 		return _files.ContainsKey( name ) || _files.ContainsKey( name + ".0" ) ? name : null;
+	}
+
+	/// <summary>
+	/// The pictures and colour of one of the game's decal materials ("materials/decals/metal_tin"), or null
+	/// when it isn't there or has no picture.
+	/// </summary>
+	public (Texture Color, Texture Normal, Color Tint)? LoadDecal( string material )
+	{
+		string mtl = PakFile.Normalize( material );
+		if ( !mtl.EndsWith( ".mtl" ) ) mtl += ".mtl";
+		var node = MaterialFile( mtl );
+		if ( node is null ) return null;
+		// A decal material with sub materials draws with its first.
+		if ( node.Child( "SubMaterials" ) is { Children.Count: > 0 } subs ) node = subs.Children[0];
+
+		Texture color = null, normal = null;
+		foreach ( var texture in node.Child( "Textures" )?.Children ?? new List<XmlNode>() )
+		{
+			string file = ResolveTexture( texture.Get( "File", "" ) );
+			if ( file is null ) continue;
+			switch ( texture.Get( "Map", "" ) )
+			{
+				case "Diffuse": color = LoadTexture( file, false ); break;
+				case "Bumpmap": normal = LoadTexture( file, true ); break;
+			}
+		}
+		if ( color is null ) return null;
+
+		var tint = ParseColor( node.Get( "Diffuse" ) );
+		return (color, normal, tint.WithAlpha( Math.Clamp( node.GetFloat( "Opacity", 1f ), 0f, 1f ) ));
 	}
 
 	XmlNode MaterialFile( string mtl )
@@ -637,6 +701,45 @@ public sealed class GameMount : BaseGameMount
 	}
 
 	readonly ConcurrentDictionary<string, string> _surfaceKinds = new();
+	readonly ConcurrentDictionary<string, List<(string Game, string Here, int Weight)>> _gameSurfaces = new();
+
+	/// <summary>
+	/// The game's own names for what one of the mount's models is made of ("mat_metal_thin"), each with this
+	/// engine's surface it was given and how much of the model it covers, the most first. Empty for other models.
+	/// </summary>
+	public List<(string Game, string Here, int Weight)> GameSurfacesOf( string model )
+	{
+		if ( string.IsNullOrEmpty( model ) || !model.StartsWith( "mount://", StringComparison.OrdinalIgnoreCase ) ) return new();
+		return _gameSurfaces.GetOrAdd( model, _ =>
+		{
+			var found = new Dictionary<(string, string), int>();
+			try
+			{
+				string file = model[( model.IndexOf( '/', model.IndexOf( "://", StringComparison.Ordinal ) + 3 ) + 1 )..];
+				file = System.IO.Path.ChangeExtension( file, ".cgf" );
+				if ( !FileExists( file ) ) file = System.IO.Path.ChangeExtension( file, ".cga" );
+				var data = ReadFile( file );
+				if ( data is null ) return new();
+				var cgf = new CgfFile( data );
+				string mtl = FindMaterialFile( file, cgf.MaterialName );
+				var root = mtl is null ? null : MaterialFile( mtl );
+				var subs = root?.Child( "SubMaterials" );
+				foreach ( var part in cgf.Parts )
+					foreach ( var subset in part.Subsets )
+					{
+						var node = subs is not null && subs.Children.Count > 0 ? subs.Children[Math.Clamp( subset.MaterialId, 0, subs.Children.Count - 1 )] : root;
+						string said = node?.Get( "SurfaceType", "" ) ?? "";
+						if ( !said.StartsWith( "mat_", StringComparison.OrdinalIgnoreCase ) ) continue;
+						var key = (said.ToLowerInvariant(), SurfaceKind( file, cgf.MaterialName, subset.MaterialId ));
+						found[key] = found.GetValueOrDefault( key ) + subset.IndexCount;
+					}
+			}
+			catch ( Exception )
+			{
+			}
+			return found.OrderByDescending( x => x.Value ).Select( x => (x.Key.Item1, x.Key.Item2, x.Value) ).ToList();
+		} );
+	}
 
 	/// <summary>
 	/// What this engine calls the stuff a sub material is made of, going by what the game's material says it is.
@@ -783,6 +886,109 @@ public sealed class GameMount : BaseGameMount
 		} );
 	}
 
+	/// <summary>
+	/// One named part of a model file, only in the materials <paramref name="keepMaterial"/> picks by name: a rotor's
+	/// blades apart from its blur. <paramref name="tag"/> tells one such pick from another.
+	/// </summary>
+	public Model LoadPart( string file, string part, string material, Func<string, bool> keepMaterial, string tag )
+	{
+		file = PakFile.Normalize( file );
+		string worn = material is null ? "" : "_" + System.IO.Path.GetFileNameWithoutExtension( material );
+		return _partModels.GetOrAdd( $"{file}#{part}{worn}~{tag}", key =>
+		{
+			try
+			{
+				return ModelLoader.Build( this, file, AssetPath( $"{file}_{part.TrimStart( (char)36 )}{worn}_{tag}.vmdl" ), x => x == part, false, material, keepMaterial );
+			}
+			catch ( Exception e )
+			{
+				Log.Warning( $"Crysis: couldn't build {key}: {e.Message}" );
+				return null;
+			}
+		} );
+	}
+
+	readonly System.Collections.Concurrent.ConcurrentDictionary<string, Vector3?> _subsetMiddles = new();
+
+	/// <summary>
+	/// The middle of what a model draws with one of its named sub materials, in the mount's model space; null when
+	/// the model has none. <paramref name="model"/> is the model's path as the mount serves it.
+	/// </summary>
+	public Vector3? SubsetMiddle( string model, string subMaterial )
+	{
+		if ( string.IsNullOrEmpty( model ) ) return null;
+		return _subsetMiddles.GetOrAdd( $"{model}#{subMaterial}", _ =>
+		{
+			try
+			{
+				string file = model;
+				int scheme = file.IndexOf( "://", StringComparison.Ordinal );
+				if ( scheme >= 0 ) file = file[( file.IndexOf( '/', scheme + 3 ) + 1 )..];
+				file = System.IO.Path.ChangeExtension( file, ".cgf" );
+				var data = ReadFile( file );
+				if ( data is null ) return null;
+				var cgf = new CgfFile( data );
+				var sum = Vector3.Zero;
+				int count = 0;
+				foreach ( var part in cgf.Parts )
+					foreach ( var subset in part.Subsets )
+					{
+						if ( !string.Equals( SubMaterialName( file, cgf.MaterialName, subset.MaterialId ), subMaterial, StringComparison.OrdinalIgnoreCase ) ) continue;
+						for ( int i = subset.FirstIndex; i < subset.FirstIndex + subset.IndexCount && i < part.Indices.Length; i++ )
+						{
+							sum += ToScene( part.Positions[part.Indices[i]] );
+							count++;
+						}
+					}
+				return count > 0 ? sum / count : null;
+			}
+			catch ( Exception )
+			{
+				return null;
+			}
+		} );
+	}
+
+	/// <summary>The name the game's material file gives one of the mount's materials made from it ("file.mtl#index"), or null.</summary>
+	public string SubMaterialOf( Material material )
+	{
+		string path = material?.ResourcePath ?? material?.Name;
+		if ( string.IsNullOrEmpty( path ) ) return null;
+		int at = path.IndexOf( "materials/", StringComparison.OrdinalIgnoreCase ), hash = path.LastIndexOf( '#' );
+		if ( at < 0 || hash < at ) return null;
+		string mtl = path[( at + "materials/".Length )..hash];
+		if ( !int.TryParse( path[( hash + 1 )..], out int index ) ) return null;
+		try
+		{
+			var root = MaterialFile( mtl );
+			var subs = root?.Child( "SubMaterials" );
+			if ( subs is null || subs.Children.Count == 0 ) return root?.Get( "Name" );
+			return index >= 0 && index < subs.Children.Count ? subs.Children[index].Get( "Name" ) : null;
+		}
+		catch ( Exception )
+		{
+			return null;
+		}
+	}
+
+	/// <summary>The name a sub material of a model's material file gives itself, or null.</summary>
+	public string SubMaterialName( string modelFile, string materialName, int subMaterial )
+	{
+		string mtl = FindMaterialFile( modelFile, materialName );
+		if ( mtl is null ) return null;
+		try
+		{
+			var root = MaterialFile( mtl );
+			var subs = root?.Child( "SubMaterials" );
+			if ( subs is null || subs.Children.Count == 0 ) return root?.Get( "Name" );
+			return subs.Children[Math.Clamp( subMaterial, 0, subs.Children.Count - 1 )].Get( "Name" );
+		}
+		catch ( Exception )
+		{
+			return null;
+		}
+	}
+
 	/// <summary>A model file without some of its named parts, as a model of its own: a vehicle's body without its wheels.</summary>
 	public Model LoadWithout( string file, ICollection<string> parts, string material = null )
 	{
@@ -833,6 +1039,51 @@ public sealed class GameMount : BaseGameMount
 
 			return found;
 		} );
+	}
+
+	Material _cloak;
+
+	/// <summary>
+	/// What a cloaked suit, its arms and its weapon are drawn with: the mount's cloak shader with the game's own weave,
+	/// noise and spark colours. One for all, its strength set as the cloak comes and goes.
+	/// </summary>
+	public Material CloakMaterial
+	{
+		get
+		{
+			if ( _cloak is not null ) return _cloak;
+			var weave = LoadTexture( "shaders/engineassets/textures/hex_ddn.dds", true );
+			var noise = LoadTexture( "shaders/engineassets/textures/perlinnoise_sum.dds", false );
+			var sparks = LoadTexture( "shaders/engineassets/textures/palette/cloak_sparks.dds", false );
+			lock ( _createLock )
+			{
+				_cloak ??= Material.Create( AssetPath( "materials/cloak" ), "shaders/crytek/cloak.shader" );
+				if ( weave is not null ) _cloak.Set( "Weave", weave );
+				if ( noise is not null ) _cloak.Set( "Noise", noise );
+				if ( sparks is not null ) _cloak.Set( "SparkColors", sparks );
+			}
+			return _cloak;
+		}
+	}
+
+	Material _cloakScreen;
+
+	/// <summary>
+	/// The cloak shader drawing nothing, for a sheet held across the whole view while anything is cloaked: the engine
+	/// copies only the part of the frame its readers cover, and the game's cloak reads from a copy of all of it.
+	/// </summary>
+	public Material CloakScreenMaterial
+	{
+		get
+		{
+			if ( _cloakScreen is not null ) return _cloakScreen;
+			lock ( _createLock )
+			{
+				_cloakScreen ??= Material.Create( AssetPath( "materials/cloak_screen" ), "shaders/crytek/cloak.shader" );
+				_cloakScreen.Set( "Unseen", 1f );
+			}
+			return _cloakScreen;
+		}
 	}
 
 	/// <summary>A see-through material of one colour, for water.</summary>
@@ -1072,15 +1323,82 @@ public sealed class GameMount : BaseGameMount
 		material.Set( "AmbientOcclusion", Texture.White );
 	}
 
+	/// <summary>The picture a material gives for one of its maps, if the installed game has it.</summary>
+	Texture MapOf( XmlNode node, string map, bool normal )
+	{
+		foreach ( var texture in node.Child( "Textures" )?.ChildrenNamed( "Texture" ) ?? Enumerable.Empty<XmlNode>() )
+			if ( texture.Get( "Map", "" ).Equals( map, StringComparison.OrdinalIgnoreCase ) && ResolveTexture( texture.Get( "File" ) ) is { } found )
+				return LoadTexture( found, normal );
+		return null;
+	}
+
+	/// <summary>
+	/// A reflex sight's glass: clear, with its mark seen far off along the sight, as large and as bright as the
+	/// game's material says. Without the mark's picture it is left clear.
+	/// </summary>
+	Material CreateSightGlass( XmlNode node, string key )
+	{
+		var mark = MapOf( node, "Diffuse", false );
+		if ( mark is null ) return null;
+		var says = node.Child( "PublicParams" );
+		lock ( _createLock )
+		{
+			var glass = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/reflex.shader" );
+			glass.SetFeature( "Glow", 1 );
+			glass.Set( "Glow", true );
+			glass.Set( "Mark", mark );
+			glass.Set( "MarkScale", Math.Clamp( says?.GetFloat( "ScopeScale", 80f ) ?? 80f, 1f, 400f ) );
+			glass.Set( "MarkBrightness", Math.Clamp( says?.GetFloat( "ScopeColorMultiplier", 160f ) ?? 160f, 0f, 400f ) );
+			glass.Set( "Shimmer", Math.Clamp( says?.GetFloat( "NoiseScale", 0.75f ) ?? 0.75f, 0f, 2f ) );
+			return glass;
+		}
+	}
+
+	/// <summary>
+	/// A scope's front glass, as the game's scope shader draws it: the scene through it at the scope's scale and centre,
+	/// the sky mirrored towards its rim, laid on the glass's own coating, as much as the game's material says.
+	/// </summary>
+	Material CreateLens( XmlNode node, string key )
+	{
+		var says = node.Child( "PublicParams" );
+		var relief = MapOf( node, "Bumpmap", true );
+		var sky = MapOf( node, "Environment", false );
+		var coating = MapOf( node, "Diffuse", false );
+		lock ( _createLock )
+		{
+			_flatNormal ??= Solid( AssetPath( "materials/flat_normal" ), 128, 128, 255 );
+			_black ??= Solid( AssetPath( "materials/black" ), 0, 0, 0 );
+			var lens = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/lens.shader" );
+			lens.SetFeature( "Window", 1 );
+			lens.Set( "Window", true );
+			lens.Set( "Relief", relief ?? _flatNormal );
+			lens.Set( "Sky", sky ?? _black );
+			lens.Set( "Coating", coating ?? Texture.White );
+			var tint = ParseColor( says?.Get( "LensColor" ) );
+			lens.Set( "LensColor", new Vector3( tint.r, tint.g, tint.b ) );
+			var glass = ParseColor( node.Get( "Diffuse", "1,1,1" ) );
+			lens.Set( "GlassColor", new Vector3( glass.r, glass.g, glass.b ) );
+			lens.Set( "Mirroring", Math.Clamp( says?.GetFloat( "ReflectionAmount", 0.85f ) ?? 0.85f, 0f, 1f ) );
+			lens.Set( "SeeThrough", Math.Clamp( says?.GetFloat( "RefractionAmount", 1f ) ?? 1f, 0f, 1f ) );
+			lens.Set( "RimBias", Math.Clamp( says?.GetFloat( "FresnelBias", 0.7f ) ?? 0.7f, 0f, 1f ) );
+			lens.Set( "Bending", Math.Clamp( says?.GetFloat( "ScopeRefrBumpScale", 0.1f ) ?? 0.1f, 0f, 2f ) );
+			lens.Set( "CenterX", Math.Clamp( says?.GetFloat( "ScopeCenterX", 0f ) ?? 0f, -1f, 1f ) );
+			lens.Set( "CenterY", Math.Clamp( says?.GetFloat( "ScopeCenterY", 0f ) ?? 0f, -1f, 1f ) );
+			lens.Set( "Scale", Math.Clamp( says?.GetFloat( "ScopeScale", 1f ) ?? 1f, 0.05f, 10f ) );
+			return lens;
+		}
+	}
+
 	Material CreateMaterial( XmlNode node, string key )
 	{
 		string shader = node.Get( "Shader", "Illum" );
 		ShaderUse.AddOrUpdate( shader, key, ( _, seen ) => seen.Length > 400 ? seen : seen + " | " + key );
 		if ( shader.Equals( "Nodraw", StringComparison.OrdinalIgnoreCase ) ) return null;
 
-		// Lenses and sight glass are drawn by shaders of the game's own that bend or mark what is seen through them.
-		// Drawn plainly they are black discs, so they are left clear instead.
-		if ( shader.Equals( "Scopes", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Specialeffects", StringComparison.OrdinalIgnoreCase ) ) return null;
+		// Lenses and sight glass are drawn by shaders of the game's own that bend or mark what is seen through them:
+		// here by the mount's own, with the pictures and values the game's material gives.
+		if ( shader.Equals( "Scopes", StringComparison.OrdinalIgnoreCase ) ) return CreateSightGlass( node, key );
+		if ( shader.Equals( "Specialeffects", StringComparison.OrdinalIgnoreCase ) ) return CreateLens( node, key );
 
 		// Light beams are planes the game lights up with a shader of its own; drawn plainly they are white slabs.
 		string materialName = node.Get( "Name", "" );
@@ -1185,8 +1503,14 @@ public sealed class GameMount : BaseGameMount
 		bool lightish = shader.Contains( "particles", StringComparison.OrdinalIgnoreCase ) || shader.Contains( "beam", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Hologram", StringComparison.OrdinalIgnoreCase )
 			|| shader.Equals( "Muzzleflash", StringComparison.OrdinalIgnoreCase ) || shader.StartsWith( "Fx_", StringComparison.OrdinalIgnoreCase );
 		bool screen = shader.Equals( "Monitor", StringComparison.OrdinalIgnoreCase );
+		bool blurDisc = node.Get( "Name", "" ).Contains( "motion_blur", StringComparison.OrdinalIgnoreCase )
+			|| named.Contains( "_blending", StringComparison.OrdinalIgnoreCase ) && key.Contains( "/vehicles/", StringComparison.OrdinalIgnoreCase );
 		bool ice = shader.Equals( "Ice", StringComparison.OrdinalIgnoreCase );
 		bool eye = shader.Contains( "Eye", StringComparison.OrdinalIgnoreCase );
+		// A window the game draws with an ordinary shader rather than its glass one: a see-through sheet, tinted
+		// as dark as its colour and mirroring as its file says, as a helicopter's canopy.
+		bool window = !shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase ) && opacity < 0.995f
+			&& node.Get( "SurfaceType", "" ).Contains( "glass", StringComparison.OrdinalIgnoreCase );
 
 		// Walls, rocks and the like whose material asks for the shading kept at the model's vertices are made with
 		// this mount's own shader, which lays that shading on; the engine's stock one has no place for it.
@@ -1209,12 +1533,12 @@ public sealed class GameMount : BaseGameMount
 		bool overlaidEye = eye && asks.Contains( "%EYE_OVERLAY", StringComparison.OrdinalIgnoreCase );
 		bool shaded = UseOwnShader && ( eye || sparks || asksShade || asksDepth || glowByFourth || smoothByFourth || fineBumps || streaks || edged || ofSkin || ofCloth ) && !plant && !water && !cloud && !lightish
 			&& !shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase )
-			&& !screen && !ice && !overlaidEye
+			&& !screen && !ice && !overlaidEye && !window
 			&& ( OwnShaderEverywhere || key.StartsWith( "objects/library", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "objects/natural", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "materials/", StringComparison.OrdinalIgnoreCase ) );
 
 		lock ( _createLock )
 		{
-			var material = Material.Create( AssetPath( "materials/" + key ), plant ? ( ownPlant ? "shaders/crytek/surface.shader" : "shaders/foliage.shader" ) : shaded ? "shaders/crytek/surface.shader" : "shaders/complex.shader" );
+			var material = Material.Create( AssetPath( "materials/" + key ), plant ? ( ownPlant ? "shaders/crytek/surface.shader" : "shaders/foliage.shader" ) : shaded && !blurDisc ? "shaders/crytek/surface.shader" : "shaders/complex.shader" );
 			// Each of the game's shaders stands for a kind of stuff, and each kind is shown in its own way:
 			// glass is seen through, leaves are cut out by their picture, cloth and skin are dull, metal gleams.
 			bool glass = shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase );
@@ -1227,6 +1551,20 @@ public sealed class GameMount : BaseGameMount
 
 			material.Set( "Color", color ?? Texture.White );
 			SetSurfaceDefaults( material, normal );
+
+			// A rotor's blur disc: streaks in the picture's fourth channel, in the material's own (dark) colour. The game
+			// fades it in by how fast the rotor turns, which the vehicle does here through the renderer's tint.
+			if ( blurDisc )
+			{
+				material.SetFeature( "F_TRANSLUCENT", 1 );
+				material.Set( "Roughness", Grey( 200 ) );
+				Put( material, "ColorTint", new Color( Math.Max( tint.r, 0.06f ), Math.Max( tint.g, 0.06f ), Math.Max( tint.b, 0.06f ) ) );
+				Put( material, "OpacityScale", 1f );
+				// A disc is a single sheet the game draws from both sides: seen from below it would be missing.
+				if ( ( flags & 0x2 ) != 0 ) material.SetFeature( "F_RENDER_BACKFACES", 1 );
+				return material;
+			}
+
 
 			if ( shaded )
 			{
@@ -1268,23 +1606,23 @@ public sealed class GameMount : BaseGameMount
 					}
 					if ( ofSkin ) material.Set( "SkinSoft", 0.5f );
 
-					// A suit that glows in a colour of its own, in waves, as fast and as narrow as its file says.
-					if ( sparks )
+					// The suit's sparks: the shader draws them as the game does, with the material file's own values as
+					// they stand. Only where the material asks for the suit's effects, as in the game.
+					if ( sparks && asks.Contains( "%NANOSUIT_EFFECTS", StringComparison.OrdinalIgnoreCase ) )
 					{
 						var glow = ParseColor( says.Get( "SparksColor" ) );
-						float brightest = MathF.Max( glow.r, MathF.Max( glow.g, glow.b ) );
 						float strong = says.GetFloat( "SparksMultiplier", 0f );
-						if ( brightest > 0.02f && strong > 0.01f )
+						float sharp = says.GetFloat( "SparksPow", 0f );
+						if ( strong > 0.0001f && sharp > 0.0001f && glow.r + glow.g + glow.b > 0.001f )
 						{
-							material.Set( "GlowColor", new Vector3( glow.r, glow.g, glow.b ) / brightest );
-							material.Set( "GlowStrength", Math.Clamp( 0.02f + strong * 0.006f, 0.05f, 0.15f ) );
-							material.Set( "GlowOnPicture", 0.2f );
-							// The suit's picture keeps its weave of cells in its fourth channel: the glow shows through
-							// that weave only, so the suit's surface stays seen between the cells.
-							material.Set( "GlowByFourth", 1f );
-							material.Set( "GlowPulse", Math.Clamp( says.GetFloat( "SparksFrequency", 0f ), 0f, 12f ) );
-							material.Set( "GlowPulseSharp", Math.Clamp( says.GetFloat( "SparksPow", 4f ), 1f, 12f ) );
-							material.Set( "GlowPulseStart", says.GetFloat( "SparksPhase", 0f ) );
+							material.Set( "SparksColor", new Vector3( glow.r, glow.g, glow.b ) );
+							material.Set( "SparksMultiplier", strong );
+							material.Set( "SparksPow", sharp );
+							material.Set( "SparksPhase", says.GetFloat( "SparksPhase", 0f ) );
+							material.Set( "SparksFrequency", says.GetFloat( "SparksFrequency", 0f ) );
+							material.Set( "SparksEdgeBase", says.GetFloat( "FresnelBias", 1f ) );
+							material.Set( "SparksEdgeGain", says.GetFloat( "FresnelScale", 1f ) );
+							material.Set( "SparksEdgePower", Math.Clamp( says.GetFloat( "FresnelPower", 2f ), 0.5f, 8f ) );
 						}
 					}
 					if ( ofCloth && says is not null )
@@ -1513,6 +1851,20 @@ public sealed class GameMount : BaseGameMount
 				return material;
 			}
 
+			if ( window )
+			{
+				var canopy = node.Child( "PublicParams" );
+				float smooth = Math.Clamp( canopy?.GetFloat( "Glossiness", 0.9f ) ?? 0.9f, 0f, 1f );
+				float mirror = Math.Clamp( canopy?.GetFloat( "ReflectionAmount", 0.5f ) ?? 0.5f, 0f, 1f );
+				material.SetFeature( "F_TRANSLUCENT", 1 );
+				material.Set( "Color", Texture.White );
+				material.Set( "Roughness", Grey( (byte)( 10 + 60 * ( 1f - smooth ) ) ) );
+				Put( material, "Metalness", 0.2f + 0.5f * mirror );
+				Put( material, "ColorTint", tint );
+				Put( material, "OpacityScale", Math.Clamp( opacity, 0.25f, 0.9f ) );
+				return material;
+			}
+
 			if ( soft ) material.Set( "Roughness", Grey( 232 ) );
 			if ( ice ) material.Set( "Roughness", Grey( 40 ) );
 			if ( eye ) material.Set( "Roughness", Grey( 28 ) );
@@ -1649,10 +2001,19 @@ public sealed class GameMount : BaseGameMount
 				var rgba = DecodePixels( shine, false, out int width, out int height );
 				if ( rgba is null || width == 0 || height == 0 ) return null;
 
+				// A picture said to keep the smoothness in its fourth channel that has nothing there (stored without
+				// one, so read as full everywhere) would make the whole surface a mirror: its shine is read as usual.
+				bool kept = apart;
+				if ( kept )
+				{
+					kept = false;
+					for ( int i = 3; i < rgba.Length; i += 4 ) if ( rgba[i] < 250 ) { kept = true; break; }
+				}
+
 				var pixels = new byte[rgba.Length];
 				for ( int i = 0; i < rgba.Length; i += 4 )
 				{
-					float bright = apart ? rgba[i + 3] : MathF.Max( rgba[i], MathF.Max( rgba[i + 1], rgba[i + 2] ) );
+					float bright = kept ? rgba[i + 3] : MathF.Max( rgba[i], MathF.Max( rgba[i + 1], rgba[i + 2] ) );
 					float level = 238f - bright * ( soft ? 0.35f : 0.6f );
 					byte grey = (byte)Math.Clamp( level, 70f, 240f );
 					pixels[i] = pixels[i + 1] = pixels[i + 2] = grey;

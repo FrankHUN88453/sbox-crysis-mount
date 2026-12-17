@@ -17,6 +17,11 @@ public sealed class DbaFile
 	public sealed class Track
 	{
 		public int PositionTimes = -1, Positions = -1, RotationTimes = -1, Rotations = -1;
+
+		// A lone animation file keeps its keys with each bone rather than in shared tables: they are read out at once.
+		public float[] OwnPositionTimes, OwnRotationTimes;
+		public Vector3[] OwnPositions;
+		public Quaternion[] OwnRotations;
 	}
 
 	public sealed class Animation
@@ -40,7 +45,10 @@ public sealed class DbaFile
 
 	const int MotionParamsSize = 132;
 
-	public DbaFile( byte[] data )
+	/// <summary>
+	/// Read a database, or a single animation file (.caf), which then holds one animation under <paramref name="name"/>.
+	/// </summary>
+	public DbaFile( byte[] data, string name = null )
 	{
 		_data = data;
 		if ( data.Length < 64 || Encoding.ASCII.GetString( data, 0, 6 ) != "CryTek" ) throw new InvalidDataException( "Not a CryTek chunk file" );
@@ -50,16 +58,94 @@ public sealed class DbaFile
 		int count = I32( table );
 		int entrySize = version == 0x744 ? 16 : 20;
 
+		Animation single = null;
 		for ( int i = 0; i < count; i++ )
 		{
 			int p = table + 4 + i * entrySize;
-			if ( BitConverter.ToUInt32( data, p ) == 0xCCCC000D && BitConverter.ToUInt32( data, p + 4 ) == 0x905 )
+			uint type = BitConverter.ToUInt32( data, p ), chunkVersion = BitConverter.ToUInt32( data, p + 4 );
+			if ( type == 0xCCCC000D && chunkVersion == 0x905 )
 			{
 				ReadController( I32( p + 8 ) + 16 );
 				return;
 			}
+
+			single ??= new Animation { Name = (name ?? "animation").Replace( '\\', '/' ).ToLowerInvariant() };
+			if ( type == 0xAAFC0002 ) ReadHeader( single, I32( p + 8 ) + 16 );
+			else if ( type == 0xCCCC000D && chunkVersion == 0x829 ) ReadTrack( single, I32( p + 8 ) + 16 );
 		}
+
+		if ( single is not null && single.Tracks.Count > 0 ) Animations[single.Name] = single;
 	}
+
+	/// <summary>How long a lone animation file runs and how fast.</summary>
+	void ReadHeader( Animation animation, int p )
+	{
+		int ticksPerFrame = I32( p + 8 );
+		float secondsPerTick = F32( p + 12 );
+		animation.Start = I32( p + 16 );
+		animation.End = I32( p + 20 );
+		if ( ticksPerFrame > 0 && secondsPerTick > 0f ) animation.SecondsPerFrame = ticksPerFrame * secondsPerTick;
+	}
+
+	/// <summary>One bone's keys in a lone animation file: turns, their times, places, and their times or the turns' again.</summary>
+	void ReadTrack( Animation animation, int p )
+	{
+		uint controller = BitConverter.ToUInt32( _data, p );
+		int rotations = U16( p + 4 ), positions = U16( p + 6 );
+		int rotationFormat = _data[p + 8], rotationTimeFormat = _data[p + 9], positionFormat = _data[p + 10];
+		bool ownPositionTimes = _data[p + 11] != 0;
+		int positionTimeFormat = _data[p + 12];
+		bool aligned = _data[p + 13] != 0;
+		p += 16;
+
+		void Align() { if ( aligned ) p = (p + 3) & ~3; }
+
+		var track = new Track();
+		if ( rotations > 0 )
+		{
+			int size = QuaternionSize( rotationFormat );
+			if ( size == 0 ) return;
+			track.OwnRotations = new Quaternion[rotations];
+			for ( int i = 0; i < rotations; i++ ) track.OwnRotations[i] = DecodeQuaternion( rotationFormat, p + i * size );
+			p += rotations * size;
+			Align();
+			track.OwnRotationTimes = ReadTimes( ref p, rotationTimeFormat, rotations );
+			Align();
+		}
+
+		if ( positions > 0 )
+		{
+			track.OwnPositions = new Vector3[positions];
+			for ( int i = 0; i < positions; i++ ) track.OwnPositions[i] = new Vector3( F32( p + i * 12 ), F32( p + i * 12 + 4 ), F32( p + i * 12 + 8 ) );
+			p += positions * 12;
+			Align();
+			track.OwnPositionTimes = ownPositionTimes ? ReadTimes( ref p, positionTimeFormat, positions ) : track.OwnRotationTimes;
+		}
+
+		animation.Tracks[controller] = track;
+	}
+
+	float[] ReadTimes( ref int p, int format, int count )
+	{
+		var times = new float[count];
+		switch ( format )
+		{
+			case 0: for ( int i = 0; i < count; i++ ) times[i] = F32( p + i * 4 ); p += count * 4; break;
+			case 1: for ( int i = 0; i < count; i++ ) times[i] = U16( p + i * 2 ); p += count * 2; break;
+			case 2: for ( int i = 0; i < count; i++ ) times[i] = _data[p + i]; p += count; break;
+			default:
+				// First and last frame only: the keys lie evenly between.
+				float first = format == 3 ? F32( p ) : format == 4 ? U16( p ) : _data[p];
+				float last = format == 3 ? F32( p + 4 ) : format == 4 ? U16( p + 2 ) : _data[p + 1];
+				for ( int i = 0; i < count; i++ ) times[i] = count > 1 ? first + (last - first) * i / (count - 1) : first;
+				p += format == 3 ? 8 : format == 4 ? 4 : 2;
+				break;
+		}
+
+		return times;
+	}
+
+	static int QuaternionSize( int format ) => format switch { 0 or 1 => 16, 3 or 5 => 6, 4 => 4, 6 or 7 or 8 => 8, _ => 0 };
 
 	int I32( int offset ) => BitConverter.ToInt32( _data, offset );
 	int U16( int offset ) => BitConverter.ToUInt16( _data, offset );
@@ -217,6 +303,23 @@ public sealed class DbaFile
 	{
 		if ( !animation.Tracks.TryGetValue( controller, out var track ) ) return false;
 
+		if ( track.OwnRotations is not null || track.OwnPositions is not null )
+		{
+			if ( track.OwnPositions is { Length: > 0 } ps )
+			{
+				Bracket( track.OwnPositionTimes, frame, ps.Length, out int a, out int b, out float t );
+				position = a == b ? ps[a] : Vector3.Lerp( ps[a], ps[b], t );
+			}
+
+			if ( track.OwnRotations is { Length: > 0 } rs )
+			{
+				Bracket( track.OwnRotationTimes, frame, rs.Length, out int a, out int b, out float t );
+				rotation = a == b ? rs[a] : Quaternion.Normalize( Quaternion.Slerp( rs[a], rs[b], t ) );
+			}
+
+			return true;
+		}
+
 		if ( track.Positions >= 0 && _posLength[track.Positions] > 0 )
 		{
 			int keys = _posLength[track.Positions];
@@ -246,16 +349,21 @@ public sealed class DbaFile
 
 	Quaternion Rotation( int track, int key )
 	{
-		int p = _tracks + _rotOffset[track];
-		key = Math.Max( 0, key );
+		int format = _rotFormat[track];
+		int size = format == 5 ? 6 : format == 8 ? 8 : 16;
+		return DecodeQuaternion( format, _tracks + _rotOffset[track] + Math.Max( 0, key ) * size );
+	}
+
+	Quaternion DecodeQuaternion( int format, int p )
+	{
 		Span<float> c = stackalloc float[4];
 
-		switch ( _rotFormat[track] )
+		switch ( format )
 		{
 			case 5:
 			{
 				// 48 bits: which component was dropped, then the other three at 15 bits each.
-				p += key * 6;
+
 				ulong value = (ulong)U16( p ) | ((ulong)U16( p + 2 ) << 16) | ((ulong)U16( p + 4 ) << 32);
 				int dropped = (int)(value >> 46);
 				float sum = 0f;
@@ -273,7 +381,6 @@ public sealed class DbaFile
 			case 8:
 			{
 				// 64 bits: the dropped component, then two at 21 bits and one at 20.
-				p += key * 8;
 				ulong value = BitConverter.ToUInt64( _data, p );
 				int dropped = (int)(value >> 62);
 				float sum = 0f;
@@ -297,8 +404,8 @@ public sealed class DbaFile
 				c[dropped] = MathF.Sqrt( Math.Max( 0f, 1f - sum ) );
 				break;
 			}
+			case 0:
 			case 1:
-				p += key * 16;
 				return Quaternion.Normalize( new Quaternion( F32( p ), F32( p + 4 ), F32( p + 8 ), F32( p + 12 ) ) );
 			default:
 				return Quaternion.Identity;

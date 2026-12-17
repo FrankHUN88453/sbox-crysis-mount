@@ -93,6 +93,22 @@ public sealed class WeaponPrefab : ResourceLoader<GameMount>
 			weapon.ReloadTime = _definition.ReloadTime;
 			weapon.DeployTime = 0.4f;
 
+			// The game's soldiers carry the same guns: how they use them is worked out from what the gun is.
+			weapon.UsableByNpcs = !_definition.Melee;
+			bool lobs = _definition.ProjectileSpeed > 0f;
+			weapon.Npc = new BaseCombatWeapon.NpcUsage
+			{
+				MinRange = lobs ? 400f : 0f,
+				MaxRange = lobs ? 3000f : _definition.Pellets > 1 ? 900f : _definition.RoundsPerMinute < 150f ? 4000f : 2400f,
+				BurstMin = _definition.Automatic ? 3 : 1,
+				BurstMax = _definition.Automatic ? 8 : 2,
+				RestMin = lobs ? 3f : 0.4f,
+				RestMax = lobs ? 6f : 1.4f,
+				SpreadScale = 1.5f,
+				CanBePickedUp = true,
+			};
+			weapon.HoldBone = Characters.CharacterLoader.HoldBone;
+
 			if ( _definition.Melee )
 			{
 				// Bare hands need nothing loaded; the blow is what the game's files say it is.

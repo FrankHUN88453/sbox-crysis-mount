@@ -287,11 +287,22 @@ public sealed class MovieRaster
 		if ( _cover.Length < span ) _cover = new float[span];
 
 		bool graded = !solid && fill.Kind is FillKind.Linear or FillKind.Radial && fill.Stops is { Length: > 0 };
+		bool bitmap = !solid && fill.Kind == FillKind.Bitmap;
 		var back = Affine.Identity;
 		if ( graded && !fill.Matrix.Then( here ).Invert( out back ) ) graded = false;
 
-		// A picture fill can't be had from here; it is left out rather than painted as a flat slab.
-		if ( !solid && fill.Kind == FillKind.Bitmap ) return;
+		byte[] bmpPixels = null; int bmpW = 0, bmpH = 0;
+		if ( bitmap )
+		{
+			if ( _movie is not null && _movie.Images.TryGetValue( fill.Bitmap, out var img ) && img.Rgba is not null )
+			{
+				bmpPixels = img.Rgba; bmpW = img.Width; bmpH = img.Height;
+				if ( !fill.Matrix.Then( here ).Invert( out back ) ) bitmap = false;
+			}
+			else bitmap = false;
+		}
+		bool plain = !solid && !graded && !bitmap;
+		if ( plain && fill.Kind != FillKind.Solid ) return;
 
 		const int Rows = 4;
 		for ( int y = top; y <= bottom; y++ )
@@ -341,6 +352,14 @@ public sealed class MovieRaster
 					float gx = back.A * px + back.C * py + back.Tx, gy = back.B * px + back.D * py + back.Ty;
 					float t = fill.Kind == FillKind.Linear ? ( gx + 16384f ) / 32768f : MathF.Sqrt( gx * gx + gy * gy ) / 16384f;
 					color = Grade( fill, Math.Clamp( t, 0f, 1f ) );
+				}
+				else if ( bitmap )
+				{
+					float px = x + 0.5f, py = y + 0.5f;
+					float gx = back.A * px + back.C * py + back.Tx, gy = back.B * px + back.D * py + back.Ty;
+					int sx = Math.Clamp( (int)(gx / 20f), 0, bmpW - 1 ), sy2 = Math.Clamp( (int)(gy / 20f), 0, bmpH - 1 );
+					int bi = (sy2 * bmpW + sx) * 4;
+					color = new Rgba { R = bmpPixels[bi] / 255f, G = bmpPixels[bi + 1] / 255f, B = bmpPixels[bi + 2] / 255f, A = bmpPixels[bi + 3] / 255f };
 				}
 
 				float a = solid ? cover : color.A * shade.A * cover;

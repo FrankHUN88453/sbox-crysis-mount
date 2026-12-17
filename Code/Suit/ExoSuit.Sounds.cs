@@ -38,6 +38,7 @@ public sealed partial class ExoSuit
 				_ => "",
 			};
 			if ( leaving.Length > 0 ) PlaySound( Bank + leaving, 0.6f );
+			if ( _soundedMode == SuitMode.Veil ) PlayVoice( "suit_full_cloak_off" );
 			_soundedMode = Mode;
 		}
 

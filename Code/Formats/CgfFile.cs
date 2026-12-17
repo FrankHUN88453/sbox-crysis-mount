@@ -25,14 +25,18 @@ public sealed class CgfFile
 	public sealed class Part
 	{
 		public string NodeName;
+
+		/// <summary>Where the part's node sits in the model and how it is turned: what the part turns about when it moves.</summary>
+		public Matrix4x4 World = Matrix4x4.Identity;
 		public Vector3[] Positions;
 		public Vector3[] Normals;
 		public Vector2[] TexCoords;
+
+		/// <summary>The way each vertex's relief picture runs across the surface; the fourth value is the sign its other way is turned by.</summary>
 		public Vector4[] Tangents;
 
 		/// <summary>A colour for each vertex, where the file has them: red, green, blue and a fourth value.</summary>
 		public Color32[] Colors;
-		public Vector4[] Binormals;
 		public int[] Indices;
 		public List<Subset> Subsets = new();
 	}
@@ -318,7 +322,8 @@ public sealed class CgfFile
 			if ( part is null ) continue;
 
 			part.NodeName = node.Name;
-			placed.Add( (part, World( node )) );
+			part.World = World( node );
+			placed.Add( (part, part.World) );
 			Parts.Add( part );
 		}
 
@@ -365,6 +370,16 @@ public sealed class CgfFile
 			var n = Vector3.TransformNormal( part.Normals[i], world );
 			float length = n.Length();
 			part.Normals[i] = length > 1e-6f ? n / length : Vector3.UnitZ;
+		}
+
+		if ( part.Tangents is null ) return;
+		// A part put in place mirrored has its two ways across the surface swap hands.
+		float hand = world.GetDeterminant() < 0f ? -1f : 1f;
+		for ( int i = 0; i < part.Tangents.Length; i++ )
+		{
+			var old = part.Tangents[i];
+			var t = Vector3.TransformNormal( new Vector3( old.X, old.Y, old.Z ), world );
+			if ( t.Length() > 1e-6f ) part.Tangents[i] = new Vector4( Vector3.Normalize( t ), old.W * hand );
 		}
 	}
 
@@ -433,6 +448,7 @@ public sealed class CgfFile
 		if ( tangents >= 0 && tangentSize == 16 && tangentCount == posCount )
 		{
 			part.Normals ??= new Vector3[posCount];
+			part.Tangents = new Vector4[posCount];
 			for ( int i = 0; i < posCount; i++ )
 			{
 				int o = tangents + i * 16;
@@ -443,6 +459,9 @@ public sealed class CgfFile
 				float length = n.Length();
 				if ( length > 1e-3f ) part.Normals[i] = n / length;
 				else if ( part.Normals[i] == default ) part.Normals[i] = Vector3.UnitZ;
+
+				// The file's second way is the one green leans along; this engine's shaders turn green over, so it goes in reversed.
+				if ( t.Length() > 1e-3f ) part.Tangents[i] = new Vector4( Vector3.Normalize( t ), Vector3.Dot( Vector3.Cross( part.Normals[i], t ), b ) > 0f ? -1f : 1f );
 			}
 		}
 

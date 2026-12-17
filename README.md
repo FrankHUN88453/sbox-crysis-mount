@@ -10,7 +10,7 @@ The assembly is named after the studio rather than the game so that it can hold 
 
 ## Status
 
-Work in progress, and rough. It was developed against the `island` level and the eleven hand-held weapons; other levels load through the same code but have not been checked. Expect missing features and wrong-looking things. See [Known gaps](#known-gaps).
+Work in progress, and rough. It was developed against the `island` level, the eleven hand-held weapons, the game's soldiers and animals and its wheeled vehicles; other levels load through the same code but have not been checked. Expect missing features and wrong-looking things. See [Known gaps](#known-gaps).
 
 ## Installing
 
@@ -43,22 +43,29 @@ To work on the mount instead, clone this repository into `<s&box install>/mounts
 | Weapon and accessory item scripts | Weapon prefabs: rate of fire, clip size, damage, sounds, magazines, attachments, projectiles |
 | Particle libraries | Muzzle flashes, shell casings, impacts, explosions |
 | Level `terrain.dat`, terrain colour tiles, mission and entity archetype files | A level prefab: terrain, placed objects, buildings, vegetation |
+| `.cdf` character definitions, entity archetypes and equipment packs | Soldiers and animals to spawn, on the engine's own NPC behaviour |
+| Vehicle scripts | Wheeled vehicles on the mount's own driving and damage |
+| `.gfx` HUD movies, `libs/ui/*.xml` and the English text table | The game's own HUD screens, played as they are: the suit readout and menu, the accessory screen, scopes and crosshairs |
+| Material effect flow graphs and the game's `.cfg` settings | The suit's mode-change picture effects, recharge and healing timings |
 
 ## Using it
 
 - **Assets**: models, textures and sounds show up in the asset browser under the mount.
-- **Weapons**: spawnable prefabs under `weapons/`. Hold secondary attack to aim. `T` raises the weapon to fit attachments; arrow keys choose, `Enter` fits or removes. Each kind of weapon has its own crosshair, drawn by the mount.
+- **Weapons**: spawnable prefabs under `weapons/`. Hold secondary attack to aim. `T` raises the weapon and opens the game's own accessory screen; click an accessory to fit or remove it.
 - **Pickups**: prefabs under `items/` (ammunition boxes, a medical kit, an energy cell).
 - **Levels**: the game's levels are listed as maps wherever s&box lets you choose one (Maps > Mounts > Crysis Remastered). `crysis_level <name>` in the console (host only) swaps the running map for one, for example `crysis_level island`. Level prefabs are also listed under `levels/`.
-- **Exo Suit**: an original powered-suit component with its own HUD, written for this mount; it is not a recreation of the game's suit. Nobody wears it by default: it is an item in the weapon list, worn while it is in your inventory. `H` cycles its modes.
+- **Characters**: soldiers and animals under their own group in the spawn list. Nobody is placed in advance.
+- **Vehicles**: prefabs under `vehicles/`. Use to get in; the free seat nearest you is taken.
+- **Suit**: an item in the weapon list (or `exosuit` in the console), worn while it is in your inventory. Its readout, its mode ring (hold the middle mouse button, point at a mode, let go; not while the tool gun is out), the mode-change readout, the picture effects and the spoken lines are all played from the game's own files. `H` also cycles the modes. Energy and healing follow the game's own settings; how much faster or stronger each mode makes you is the mount's own, since the game keeps that in its program rather than its files.
 
 Objects the game stores with a broken state fall apart when damaged, structures built from jointed parts lose those parts one at a time, small props can be pushed around, and fuel drums explode.
 
 ## Known gaps
 
-- The game's own HUD is not drawn. A reader for its `.gfx` files exists (`Formats/GfxFile.cs`) but nothing renders them yet.
-- Levels: no roads, decals, lighting or time of day, AI, vehicles, scripted events or cut scenes. The sky and water are s&box's own. Terrain uses the level's colour map only, without detail layers, so it is blurry up close.
-- Materials are approximated with the standard s&box shader; material overrides placed per object in a level are ignored.
+- Only some of the game's HUD screens are played (suit, accessory screen, scopes, crosshairs). The suit's misted-screen effect on cloaking has no counterpart and is left out; its colour washes are approximated by a tint over the view.
+- Levels: no roads, decals, scripted events or cut scenes; characters and vehicles are not placed from the level. The sky and water are s&box's own. Terrain uses the level's colour map only, without detail layers, so it is blurry up close.
+- Materials are approximated with the mount's own shader and the standard ones; material overrides placed per object in a level are ignored.
+- After the editor hot-reloads the mount's code, the first-person weapon can draw as a red checker; restarting the editor fixes it.
 - Particle effects are a simplified translation; refraction and anything shader driven is skipped.
 - Loading a whole level takes a while (about 50 seconds for `island` on the development machine).
 - Multiplayer is largely untested.
@@ -73,8 +80,11 @@ Code/Formats/        file format readers
 Code/Weapons/        weapon prefabs and behaviour
 Code/Effects/        particle library reader and player
 Code/Items/          pickups, breakable and loose objects
-Code/Levels/         level prefab, console command, sea sound, distance culling
-Code/Suit/           the Exo Suit
+Code/Levels/         level prefab, console command, sea sound, distance culling, reflections
+Code/Characters/     characters, soldiers and animals
+Code/Vehicles/       wheeled vehicles: driving, seats, damage, sounds
+Code/Hud/            player for the game's .gfx HUD movies
+Code/Suit/           the suit: rules, readout, mode ring, effects, sounds
 ```
 
 ## Licence

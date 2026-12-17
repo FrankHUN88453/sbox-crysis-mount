@@ -32,6 +32,9 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 	string _name;
 	Func<string, bool> _keep;
 
+	// Set when the model is to wear another of the game's materials than the one its file names: a vehicle's other paint.
+	string _material;
+
 	// Set for something that stands fixed: it collides with its real shape whatever its size.
 	bool _hollow;
 
@@ -41,9 +44,9 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 	/// <summary>
 	/// Build a model from only the parts of a file that <paramref name="keep"/> picks, such as one piece of something broken.
 	/// </summary>
-	public static Model Build( GameMount host, string file, string name, Func<string, bool> keep, bool hollow = false )
+	public static Model Build( GameMount host, string file, string name, Func<string, bool> keep, bool hollow = false, string material = null )
 	{
-		var loader = new ModelLoader( file ) { _host = host, _name = name, _keep = keep, _hollow = hollow };
+		var loader = new ModelLoader( file ) { _host = host, _name = name, _keep = keep, _hollow = hollow, _material = material };
 		return loader.Load() as Model;
 	}
 
@@ -57,6 +60,9 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 
 		/// <summary>Whether the material says its colour is shaded by the colours the file keeps at each vertex.</summary>
 		public bool Tinted;
+
+		/// <summary>Whether the colours at each vertex say how a plant bends there rather than how it is shaded: kept as they are.</summary>
+		public bool Bends;
 	}
 
 	/// <summary>A vertex that follows up to four bones.</summary>
@@ -267,13 +273,13 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 
 			foreach ( var subset in part.Subsets )
 			{
-				var material = H.LoadMaterial( _file, cgf.MaterialName, subset.MaterialId );
+				var material = H.LoadMaterial( _file, _material ?? cgf.MaterialName, subset.MaterialId );
 				if ( material is null ) continue;
 
-				if ( !batches.TryGetValue( material, out var batch ) ) batches[material] = batch = new Batch { Tinted = H.TintedByVertex( _file, cgf.MaterialName, subset.MaterialId ) };
+				if ( !batches.TryGetValue( material, out var batch ) ) batches[material] = batch = new Batch { Tinted = H.TintedByVertex( _file, _material ?? cgf.MaterialName, subset.MaterialId ), Bends = H.BentByVertex( _file, _material ?? cgf.MaterialName, subset.MaterialId ) };
 
 				// What each face is made of goes with it, so a hit leaves the right mark and makes the right sound.
-				string made = H.SurfaceKind( _file, cgf.MaterialName, subset.MaterialId );
+				string made = H.SurfaceKind( _file, _material ?? cgf.MaterialName, subset.MaterialId );
 				int kind = kinds.IndexOf( made );
 				if ( kind < 0 && kinds.Count < 250 ) { kind = kinds.Count; kinds.Add( made ); kindCounts.Add( 0 ); }
 				if ( kind < 0 ) kind = 0;
@@ -418,10 +424,10 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 
 			foreach ( var subset in part.Subsets )
 			{
-				var material = H.LoadMaterial( _file, cgf.MaterialName, subset.MaterialId );
+				var material = H.LoadMaterial( _file, _material ?? cgf.MaterialName, subset.MaterialId );
 				if ( material is null ) continue;
 
-				if ( !batches.TryGetValue( material, out var batch ) ) batches[material] = batch = new Batch { Tinted = H.TintedByVertex( _file, cgf.MaterialName, subset.MaterialId ) };
+				if ( !batches.TryGetValue( material, out var batch ) ) batches[material] = batch = new Batch { Tinted = H.TintedByVertex( _file, _material ?? cgf.MaterialName, subset.MaterialId ), Bends = H.BentByVertex( _file, _material ?? cgf.MaterialName, subset.MaterialId ) };
 
 				int end = Math.Min( subset.FirstIndex + subset.IndexCount, part.Indices.Length );
 				for ( int i = subset.FirstIndex; i + 2 < end; i += 3 )
@@ -458,17 +464,24 @@ public sealed class ModelLoader : ResourceLoader<GameMount>
 		var normal = part.Normals is not null && index < part.Normals.Length ? GameMount.ToSceneDirection( part.Normals[index] ) : Vector3.Up;
 		var uv = part.TexCoords is not null && index < part.TexCoords.Length ? part.TexCoords[index] : default;
 
-		// Any direction across the surface will do where the file has none: it only steers normal map detail.
-		var tangent = Vector3.Cross( normal, MathF.Abs( normal.z ) > 0.9f ? Vector3.Forward : Vector3.Up ).Normal;
+		// The way the pictures run across the surface, as the file has it. Without it any direction has to do.
+		var tangent = new Vector4( Vector3.Cross( normal, MathF.Abs( normal.z ) > 0.9f ? Vector3.Forward : Vector3.Up ).Normal, 1f );
+		if ( part.Tangents is not null && part.Tangents[index] is { W: not 0f } kept )
+			tangent = new Vector4( GameMount.ToSceneDirection( new System.Numerics.Vector3( kept.X, kept.Y, kept.Z ) ), kept.W );
+		var uv2 = new Vector2( uv.X, uv.Y );
 		var texCoord = new Vector4( uv.X, uv.Y, 0f, 0f );
 
 		mapped = batch.Vertices.Count;
-		var vertex = new Vertex( position, normal, tangent, texCoord );
+		var vertex = new Vertex( position, normal, tangent, uv2 ) { TexCoord0 = texCoord };
 
 		// Plants and worn things keep their shading here: darker towards the inside of a crown, in the creases of a wall.
 		// Kept to grey, and never darker than a third, so a file that uses the colours for something else can't stain it.
 		vertex.Color = Color32.White;
-		if ( batch.Tinted && part.Colors is not null && index < part.Colors.Length )
+		if ( batch.Bends && part.Colors is not null && index < part.Colors.Length )
+		{
+			vertex.Color = part.Colors[index];
+		}
+		else if ( batch.Tinted && part.Colors is not null && index < part.Colors.Length )
 		{
 			var shade = part.Colors[index];
 			byte grey = (byte)Math.Clamp( ( shade.r + shade.g + shade.b ) / 3, 85, 255 );
@@ -572,6 +585,23 @@ public sealed class SoundLoader : ResourceLoader<GameMount>
 		return isMp3
 			? SoundFile.FromMp3( Path, data, new SoundFile.LoadOptions { Loop = _sample.Looping } )
 			: SoundFile.FromWav( Path, data, new SoundFile.LoadOptions { Loop = _sample.Looping } );
+	}
+}
+
+/// <summary>
+/// A spoken line. The game keeps each as a file of its own in an older kind of MPEG sound, which the engine's
+/// own loading plays as it stands: measured against a separate decoding of the same line, it sounds the same.
+/// </summary>
+public sealed class SpokenLoader : ResourceLoader<GameMount>
+{
+	readonly string _file;
+
+	public SpokenLoader( string file ) => _file = file;
+
+	protected override object Load()
+	{
+		var data = Host.ReadFile( _file );
+		return data is null ? null : SoundFile.FromMp3( Path, data, new SoundFile.LoadOptions { Loop = false } );
 	}
 }
 

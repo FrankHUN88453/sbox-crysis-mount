@@ -114,6 +114,7 @@ public sealed class GfxFile
 	{
 		public int Id, Width, Height;
 		public string File;
+		public byte[] Rgba;
 	}
 
 	public float Width, Height, FrameRate;
@@ -217,6 +218,30 @@ public sealed class GfxFile
 					{
 						int count = U16();
 						for ( int i = 0; i < count; i++ ) { int id = U16(); Exports[String()] = id; }
+						break;
+					}
+					case 20: case 36:
+					{
+						var image = new Image { Id = U16() };
+						int fmt = _data[_pos++];
+						image.Width = U16();
+						image.Height = U16();
+						bool alpha = code == 36;
+						if ( image.Width > 0 && image.Height > 0 && image.Width <= 4096 && image.Height <= 4096 )
+						{
+							int paletteCount = fmt == 3 ? _data[_pos++] + 1 : 0;
+							int compLen = next - _pos;
+							if ( compLen > 0 )
+							{
+								try
+								{
+									var raw = Inflate.DecompressUpTo( _data, _pos + 2, compLen - 2, image.Width * image.Height * 4 + paletteCount * (alpha ? 4 : 3) + 4096 );
+									image.Rgba = DecodeLossless( raw, image.Width, image.Height, fmt, paletteCount, alpha );
+								}
+								catch { }
+							}
+						}
+						if ( image.Rgba is not null ) Images[image.Id] = image;
 						break;
 					}
 					case 1009:
@@ -547,5 +572,62 @@ public sealed class GfxFile
 	void Align()
 	{
 		if ( _bitPos != 0 ) { _bitPos = 0; _pos++; }
+	}
+
+	static byte[] DecodeLossless( byte[] raw, int w, int h, int fmt, int paletteCount, bool alpha )
+	{
+		if ( raw is null ) return null;
+		var rgba = new byte[w * h * 4];
+		int p = 0;
+
+		if ( fmt == 3 )
+		{
+			int bpp = alpha ? 4 : 3;
+			var pal = new byte[paletteCount * 4];
+			for ( int i = 0; i < paletteCount && p + bpp <= raw.Length; i++ )
+			{
+				pal[i * 4] = raw[p++];
+				pal[i * 4 + 1] = raw[p++];
+				pal[i * 4 + 2] = raw[p++];
+				pal[i * 4 + 3] = alpha && p < raw.Length ? raw[p++] : (byte)255;
+			}
+			int rowPad = (4 - w % 4) % 4;
+			for ( int y = 0; y < h; y++ )
+			{
+				for ( int x = 0; x < w; x++ )
+				{
+					int idx = p < raw.Length ? raw[p++] : 0;
+					int at = (y * w + x) * 4;
+					int pi = Math.Min( idx, paletteCount - 1 ) * 4;
+					rgba[at] = pal[pi]; rgba[at + 1] = pal[pi + 1]; rgba[at + 2] = pal[pi + 2]; rgba[at + 3] = pal[pi + 3];
+				}
+				p += rowPad;
+			}
+		}
+		else if ( fmt == 4 )
+		{
+			for ( int i = 0; i < w * h && p + 1 < raw.Length; i++ )
+			{
+				int px = (raw[p] << 8) | raw[p + 1]; p += 2;
+				rgba[i * 4] = (byte)((px >> 10 & 0x1F) * 255 / 31);
+				rgba[i * 4 + 1] = (byte)((px >> 5 & 0x1F) * 255 / 31);
+				rgba[i * 4 + 2] = (byte)((px & 0x1F) * 255 / 31);
+				rgba[i * 4 + 3] = 255;
+			}
+		}
+		else if ( fmt == 5 )
+		{
+			for ( int i = 0; i < w * h && p + 3 < raw.Length; i++ )
+			{
+				byte a = alpha ? raw[p] : (byte)255;
+				rgba[i * 4] = raw[p + 1];
+				rgba[i * 4 + 1] = raw[p + 2];
+				rgba[i * 4 + 2] = raw[p + 3];
+				rgba[i * 4 + 3] = a;
+				p += 4;
+			}
+		}
+
+		return rgba;
 	}
 }

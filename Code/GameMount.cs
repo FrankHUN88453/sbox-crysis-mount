@@ -46,7 +46,12 @@ public sealed class GameMount : BaseGameMount
 	readonly object _createLock = new();
 	Material _fallback;
 
-	public static GameMount Current { get; private set; }
+	public static GameMount Current
+	{
+		get => _current ?? (_current = Sandbox.Mounting.Directory.Get( MountIdent ) as GameMount);
+		private set => _current = value;
+	}
+	static GameMount _current;
 
 	/// <summary>
 	/// A sample bank's header, read once.
@@ -66,13 +71,16 @@ public sealed class GameMount : BaseGameMount
 		IsInstalled = _fileSystem is not null && _fileSystem.FileExists( "/Game/objects.pak" );
 	}
 
+	/// <summary>The game's archives under Game/.</summary>
+	static readonly string[] PakNames = { "objects", "objectsch", "objectslb", "objectslba1", "objectslba2", "objectsw", "textures", "texturestr1", "texturestr2", "gamedata", "scripts", "sounds", "music", "animations" };
+
 	protected override Task Mount( MountContext context )
 	{
 		if ( _fileSystem is null ) return Task.CompletedTask;
 
 		Current = this;
 
-		foreach ( var name in new[] { "objects", "objectsch", "objectslb", "objectslba1", "objectslba2", "objectsw", "textures", "texturestr1", "texturestr2", "gamedata", "scripts", "sounds", "music", "animations" } )
+		foreach ( var name in PakNames )
 		{
 			string path = $"/Game/{name}.pak";
 			if ( !_fileSystem.FileExists( path ) ) continue;
@@ -97,7 +105,7 @@ public sealed class GameMount : BaseGameMount
 				var pak = new PakFile( archive, _fileSystem.OpenRead( $"/Game/Localized/{archive}", FileMode.Open ) );
 				_paks.Add( pak );
 				foreach ( var entry in pak.Entries )
-					if ( entry.Name.EndsWith( ".fsb" ) && !_files.ContainsKey( entry.Name ) ) _files[entry.Name] = entry;
+					if ( ( entry.Name.EndsWith( ".fsb" ) || entry.Name.EndsWith( ".mp2" ) ) && !_files.ContainsKey( entry.Name ) ) _files[entry.Name] = entry;
 				break;
 			}
 		}
@@ -105,6 +113,8 @@ public sealed class GameMount : BaseGameMount
 		{
 			context.AddError( $"Couldn't open the spoken lines: {e.Message}" );
 		}
+
+		OpenTexts();
 
 		if ( _files.Count == 0 ) return Task.CompletedTask;
 
@@ -143,6 +153,14 @@ public sealed class GameMount : BaseGameMount
 				context.Add( ResourceType.Model, path, new ModelLoader( name ) );
 				models++;
 			}
+			else if ( name.EndsWith( ".cdf" ) && Characters.CharacterDefinition.Usable( this, name ) )
+			{
+				// A character put together from its parts.
+				string path = Characters.CharacterLoader.ModelPath( name );
+				if ( !used.Add( path ) ) continue;
+				context.Add( ResourceType.Model, path, new Characters.CharacterLoader( name ) );
+				models++;
+			}
 			else if ( name.EndsWith( ".dds" ) || name.EndsWith( ".dds.0" ) )
 			{
 				string dds = name.EndsWith( ".0" ) ? name[..^2] : name;
@@ -158,6 +176,14 @@ public sealed class GameMount : BaseGameMount
 				context.Add( ResourceType.Sound, path, new MusicLoader( name ) );
 				sounds++;
 			}
+			else if ( name.EndsWith( ".mp2" ) )
+			{
+				// Spoken lines, one file a line.
+				string path = name[..^4] + ".vsnd";
+				if ( !used.Add( path ) ) continue;
+				context.Add( ResourceType.Sound, path, new SpokenLoader( name ) );
+				sounds++;
+			}
 			else if ( name.EndsWith( ".fsb" ) )
 			{
 				sounds += AddBank( context, entry, used );
@@ -167,10 +193,12 @@ public sealed class GameMount : BaseGameMount
 		int weapons = Weapons.WeaponPrefab.AddAll( this, context );
 		Suit.SuitPrefab.Add( context );
 		int supplies = Items.SupplyPrefab.AddAll( this, context );
+		int vehicles = Vehicles.VehiclePrefab.AddAll( this, context );
 		int levels = Levels.LevelPrefab.AddAll( this, context );
 		Levels.LevelScene.AddAll( this, context );
+		int npcs = Characters.NpcPrefab.AddAll( this, context );
 
-		Log.Info( $"Crysis: {models} models, {textures} textures, {sounds} sounds, {weapons} weapons, {supplies} supplies, {levels} levels" );
+		Log.Info( $"Crysis: {models} models, {textures} textures, {sounds} sounds, {weapons} weapons, {supplies} supplies, {vehicles} vehicles, {levels} levels, {npcs} characters" );
 		IsMounted = true;
 		return Task.CompletedTask;
 	}
@@ -245,7 +273,66 @@ public sealed class GameMount : BaseGameMount
 
 	public byte[] ReadFile( string name )
 	{
+		if ( _files.Count == 0 && _fileSystem is not null ) ReopenPaks();
 		return _files.TryGetValue( PakFile.Normalize( name ), out var entry ) ? entry.Read() : null;
+	}
+
+	/// <summary>
+	/// A file the game keeps loose in its install rather than in an archive, such as its settings files
+	/// (Engine/Config/common.cfg). Null when there is none.
+	/// </summary>
+	public string ReadLooseText( string path )
+	{
+		if ( _fileSystem is null ) return null;
+		path = "/" + path.Replace( '\\', '/' ).TrimStart( '/' );
+		try
+		{
+			if ( !_fileSystem.FileExists( path ) ) return null;
+			using var stream = _fileSystem.OpenRead( path, FileMode.Open );
+			using var reader = new StreamReader( stream );
+			return reader.ReadToEnd();
+		}
+		catch
+		{
+			return null;
+		}
+	}
+
+	/// <summary>The game's tables of words shown on screen, in English: only those, whatever language the spoken lines are in.</summary>
+	void OpenTexts()
+	{
+		const string path = "/Game/Localized/english.pak";
+		if ( !_fileSystem.FileExists( path ) ) return;
+		try
+		{
+			var pak = new PakFile( "english", _fileSystem.OpenRead( path, FileMode.Open ) );
+			_paks.Add( pak );
+			foreach ( var entry in pak.Entries )
+				if ( entry.Name.StartsWith( "languages/" ) ) _files[entry.Name] = entry;
+		}
+		catch { }
+	}
+
+	void ReopenPaks()
+	{
+		foreach ( var pak in _paks ) pak.Dispose();
+		_paks.Clear();
+		_files.Clear();
+
+		foreach ( var n in PakNames )
+		{
+			string path = $"/Game/{n}.pak";
+			if ( !_fileSystem.FileExists( path ) ) continue;
+			try
+			{
+				var pak = new PakFile( n, _fileSystem.OpenRead( path, FileMode.Open ) );
+				_paks.Add( pak );
+				foreach ( var entry in pak.Entries ) _files[entry.Name] = entry;
+			}
+			catch { }
+		}
+
+		OpenTexts();
 	}
 
 	/// <summary>Every file of a kind with these words somewhere in its path, wherever it lies.</summary>
@@ -522,6 +609,33 @@ public sealed class GameMount : BaseGameMount
 		} );
 	}
 
+	readonly ConcurrentDictionary<string, bool> _vertexBent = new();
+
+	/// <summary>Whether a sub material is a plant's whose bending, or shade between its leaves, is kept in the colours at each vertex.</summary>
+	public bool BentByVertex( string modelFile, string materialName, int subMaterial )
+	{
+		if ( !UseOwnShader || !PlantsOnOwnShader ) return false;
+		string mtl = FindMaterialFile( modelFile, materialName );
+		if ( mtl is null ) return false;
+
+		return _vertexBent.GetOrAdd( $"{mtl}#{subMaterial}", _ =>
+		{
+			try
+			{
+				var node = MaterialFile( mtl );
+				var subs = node?.Child( "SubMaterials" );
+				if ( subs is not null && subs.Children.Count > 0 )
+					node = subs.Children[Math.Clamp( subMaterial, 0, subs.Children.Count - 1 )];
+				return node is not null && node.Get( "Shader", "" ).Equals( "Vegetation", StringComparison.OrdinalIgnoreCase )
+					&& ( node.Get( "StringGenMask", "" ).Contains( "%DETAIL_BENDING", StringComparison.OrdinalIgnoreCase ) || node.Child( "PublicParams" )?.GetFloat( "VertexAOMultiplier", 0f ) > 0f );
+			}
+			catch ( Exception )
+			{
+				return false;
+			}
+		} );
+	}
+
 	readonly ConcurrentDictionary<string, string> _surfaceKinds = new();
 
 	/// <summary>
@@ -651,14 +765,35 @@ public sealed class GameMount : BaseGameMount
 	}
 
 	/// <summary>One named part of a model file as a model of its own.</summary>
-	public Model LoadPart( string file, string part )
+	public Model LoadPart( string file, string part, string material = null )
 	{
 		file = PakFile.Normalize( file );
-		return _partModels.GetOrAdd( $"{file}#{part}", key =>
+		string worn = material is null ? "" : "_" + System.IO.Path.GetFileNameWithoutExtension( material );
+		return _partModels.GetOrAdd( $"{file}#{part}{worn}", key =>
 		{
 			try
 			{
-				return ModelLoader.Build( this, file, AssetPath( $"{file}_{part.TrimStart( (char)36 )}.vmdl" ), x => x == part );
+				return ModelLoader.Build( this, file, AssetPath( $"{file}_{part.TrimStart( (char)36 )}{worn}.vmdl" ), x => x == part, false, material );
+			}
+			catch ( Exception e )
+			{
+				Log.Warning( $"Crysis: couldn't build {key}: {e.Message}" );
+				return null;
+			}
+		} );
+	}
+
+	/// <summary>A model file without some of its named parts, as a model of its own: a vehicle's body without its wheels.</summary>
+	public Model LoadWithout( string file, ICollection<string> parts, string material = null )
+	{
+		file = PakFile.Normalize( file );
+		string worn = material is null ? "" : "_" + System.IO.Path.GetFileNameWithoutExtension( material );
+		return _partModels.GetOrAdd( $"{file}#without{worn}:{string.Join( ",", parts.OrderBy( x => x, StringComparer.OrdinalIgnoreCase ) )}", key =>
+		{
+			try
+			{
+				var left = new HashSet<string>( parts, StringComparer.OrdinalIgnoreCase );
+				return ModelLoader.Build( this, file, AssetPath( $"{file}_body{worn}.vmdl" ), x => x is not null && !left.Contains( x ) && !ModelLoader.IsBrokenPart( x ), false, material );
 			}
 			catch ( Exception e )
 			{
@@ -970,8 +1105,14 @@ public sealed class GameMount : BaseGameMount
 				Put( beam, "ColorTint", new Color( 1f, 0.08f, 0.05f ) );
 				// With its own picture the beam fades by itself along its length and across it, so it can be drawn strongly;
 				// without one it is an even slab and has to be kept faint.
-				Put( beam, "OpacityScale", streak is null ? 0.1f : 0.9f );
-				Put( beam, "SelfIllumScale", streak is null ? 0.5f : 3f );
+				Put( beam, "OpacityScale", streak is null ? 0.1f : 1f );
+
+				// The beam's picture is a thin, dim line, a fifth as solid as a surface at its brightest; what makes it
+				// a beam is how strongly the material says it glows. The glow needs to be told where to shine: everywhere
+				// the picture is, which the picture's own faintness then shapes.
+				beam.Set( "SelfIllumMask", Texture.White );
+				float shines = node.GetFloat( "GlowAmount", 3f );
+				Put( beam, "SelfIllumScale", streak is null ? 0.5f : Math.Clamp( shines, 2f, 14f ) );
 				return beam;
 			}
 		}
@@ -1016,6 +1157,18 @@ public sealed class GameMount : BaseGameMount
 		// Markings laid over a surface are blended in by the see-through part of their picture.
 		bool overlay = node.Get( "StringGenMask", "" ).Contains( "%DECAL", StringComparison.OrdinalIgnoreCase );
 
+		// A marking whose picture the installed game does not have is left off: without the picture there is nothing
+		// to say where it is see-through, and it would be drawn as a solid patch of its colour.
+		// The same goes for one whose picture is only a few points across: a stand-in the game was shipped with
+		// in place of the real thing.
+		if ( overlay && ( color is null || ( color.Width <= 8 && color.Height <= 8 ) ) ) return null;
+
+		// A vehicle's bare metal is painted nearly black in its colours and gets its look from how it shines.
+		// Nothing here mirrors the sky onto it, so what the shine picture would add in daylight is laid into the colours.
+		if ( color is not null && shine is not null && shader.Equals( "Metal", StringComparison.OrdinalIgnoreCase )
+			&& key.Contains( "/vehicles/", StringComparison.OrdinalIgnoreCase ) && LoadMetalPaint( diffuse, shine ) is { } painted )
+			color = painted;
+
 		// Parts flagged as never drawn or as stand-ins for collision are left out, whatever shader they name.
 		int flags = node.GetInt( "MtlFlags", 0 );
 		if ( ( flags & 0x400 ) != 0 || ( flags & 0x2000 ) != 0 ) return null;
@@ -1026,6 +1179,7 @@ public sealed class GameMount : BaseGameMount
 
 		// Plants are made with the engine's own shader for them, which sways them in the wind and lets light through their leaves.
 		bool plant = UsePlantShader && shader.Equals( "Vegetation", StringComparison.OrdinalIgnoreCase );
+		bool ownPlant = plant && UseOwnShader && PlantsOnOwnShader;
 		bool water = shader.StartsWith( "Water", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Liquid", StringComparison.OrdinalIgnoreCase );
 		bool cloud = shader.Contains( "Cloud", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "VolumeObject", StringComparison.OrdinalIgnoreCase );
 		bool lightish = shader.Contains( "particles", StringComparison.OrdinalIgnoreCase ) || shader.Contains( "beam", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Hologram", StringComparison.OrdinalIgnoreCase )
@@ -1039,13 +1193,28 @@ public sealed class GameMount : BaseGameMount
 		string asks = node.Get( "StringGenMask", "" );
 		bool asksShade = asks.Contains( "%VERTCOLORS", StringComparison.OrdinalIgnoreCase );
 		bool asksDepth = asks.Contains( "%PARALLAX_OCCLUSION_MAPPING", StringComparison.OrdinalIgnoreCase ) || asks.Contains( "%OFFSET_BUMP_MAPPING", StringComparison.OrdinalIgnoreCase ) || asks.Contains( "%OFFSETBUMPMAPPING", StringComparison.OrdinalIgnoreCase );
-		bool shaded = UseOwnShader && ( asksShade || asksDepth ) && !plant && !water && !cloud && !lightish
+		// Some materials keep where they glow, or how smooth they are, in the fourth channel of their picture.
+		bool glowByFourth = asks.Contains( "%ALPHAGLOW", StringComparison.OrdinalIgnoreCase );
+		bool smoothByFourth = asks.Contains( "%GLOSS_DIFFUSEALPHA", StringComparison.OrdinalIgnoreCase );
+		// For some materials the detail picture is not a pattern of light and dark but a small relief of its own.
+		bool fineBumps = asks.Contains( "%DETAIL_BUMP_MAPPING", StringComparison.OrdinalIgnoreCase );
+		// What the material says of how it answers light: stronger towards its edges, drawn out one way, soft as skin or cloth.
+		var says = node.Child( "PublicParams" );
+		bool ofSkin = shader.Equals( "Humanskin", StringComparison.OrdinalIgnoreCase ), ofCloth = shader.Equals( "Cloth", StringComparison.OrdinalIgnoreCase ), ofHair = shader.Equals( "Hair", StringComparison.OrdinalIgnoreCase );
+		bool streaks = ofHair || asks.Contains( "%ANISO_SPECULAR", StringComparison.OrdinalIgnoreCase );
+		bool edged = says is not null && ( says.GetFloat( "FresnelBias", 1f ) < 0.9f || says.GetFloat( "FresnelScale", 1f ) > 1.3f );
+		// A suit that glows in a colour of its own has that from the engine's shader and stays on it.
+		bool sparks = says is not null && says.Attributes.ContainsKey( "SparksColor" );
+		// The thin layer laid over an eye (lashes and the wet line of the lid) stays on the engine's shader.
+		bool overlaidEye = eye && asks.Contains( "%EYE_OVERLAY", StringComparison.OrdinalIgnoreCase );
+		bool shaded = UseOwnShader && ( eye || sparks || asksShade || asksDepth || glowByFourth || smoothByFourth || fineBumps || streaks || edged || ofSkin || ofCloth ) && !plant && !water && !cloud && !lightish
 			&& !shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase )
-			&& ( key.StartsWith( "objects/library", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "objects/natural", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "materials/", StringComparison.OrdinalIgnoreCase ) );
+			&& !screen && !ice && !overlaidEye
+			&& ( OwnShaderEverywhere || key.StartsWith( "objects/library", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "objects/natural", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "materials/", StringComparison.OrdinalIgnoreCase ) );
 
 		lock ( _createLock )
 		{
-			var material = Material.Create( AssetPath( "materials/" + key ), plant ? "shaders/foliage.shader" : shaded ? "shaders/crytek/surface.shader" : "shaders/complex.shader" );
+			var material = Material.Create( AssetPath( "materials/" + key ), plant ? ( ownPlant ? "shaders/crytek/surface.shader" : "shaders/foliage.shader" ) : shaded ? "shaders/crytek/surface.shader" : "shaders/complex.shader" );
 			// Each of the game's shaders stands for a kind of stuff, and each kind is shown in its own way:
 			// glass is seen through, leaves are cut out by their picture, cloth and skin are dull, metal gleams.
 			bool glass = shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase );
@@ -1064,11 +1233,87 @@ public sealed class GameMount : BaseGameMount
 				// The same things the stock shader is told, under this shader's own names for them.
 				bool ofMetal = shader.Equals( "Metal", StringComparison.OrdinalIgnoreCase );
 				float keen = Math.Clamp( node.GetFloat( "Shininess", 0f ) / 255f, 0f, 1f );
-				if ( !ApplyShine( material, shine, node, false ) )
-					material.Set( "Roughness", Grey( (byte)Math.Clamp( 255f * ( 0.85f - keen * 0.6f - ( ofMetal ? 0.15f : 0f ) ), ofMetal ? 50f : 105f, 230f ) ) );
-				material.Set( "Metalness", ofMetal ? 0.85f : 0f );
+				bool yields = ofSkin || ofCloth || ofHair;
+				if ( !ApplyShine( material, shine, node, yields ) )
+					material.Set( "Roughness", yields ? Grey( 232 ) : Grey( (byte)Math.Clamp( 255f * ( 0.85f - keen * 0.6f - ( ofMetal ? 0.15f : 0f ) ), ofMetal ? 50f : 105f, 230f ) ) );
+				// Painted and coated weapon parts only gleam a little, as they do on the stock shader.
+				bool ofWeapon = key.Contains( "/weapons/", StringComparison.OrdinalIgnoreCase );
+				var glint = ParseColor( node.Get( "Specular" ) );
+				float mirrors = node.Get( "Specular" ) is null ? 0f : Math.Clamp( ( glint.r + glint.g + glint.b ) / 3f, 0f, 1f );
+				// A vehicle's body is painted sheet metal: called metal by the game, but with nothing around to mirror
+				// a true metal shows black, so it is given a painted finish that gleams a little.
+				bool ofVehicle = key.Contains( "/vehicles/", StringComparison.OrdinalIgnoreCase );
+				float likeMetal = yields ? 0f : ofVehicle ? ( ofMetal ? 0.6f : 0.1f ) : ofMetal ? 0.85f : ofWeapon ? Math.Clamp( 0.12f + mirrors * 0.3f, 0f, 0.42f ) : 0f;
+
+				// What the material says mirrors its surroundings is made smooth enough to show them, by as much as it says.
+				if ( !yields && asks.Contains( "%ENVIRONMENT_MAP", StringComparison.OrdinalIgnoreCase ) )
+				{
+					float mirror = Math.Clamp( says?.GetFloat( "EnvMapAmount", says.GetFloat( "ReflectionAmount", 0.5f ) ) ?? 0.5f, 0.1f, 1f );
+					likeMetal = MathF.Max( likeMetal, 0.15f + 0.35f * mirror );
+					if ( shine is null ) material.Set( "Roughness", Grey( (byte)( 150f - 95f * mirror ) ) );
+				}
+				material.Set( "Metalness", likeMetal );
+
+				ApplyEdge( material, says );
+				if ( asks.Contains( "%ALPHAMASK_DETAILMAP", StringComparison.OrdinalIgnoreCase ) ) material.Set( "DetailByFourth", 1f );
+				if ( streaks || ofSkin || ofCloth )
+				{
+					material.SetFeature( "OwnLight", 1 );
+					material.Set( "OwnLight", true );
+					if ( streaks )
+					{
+						material.Set( "Streak", ofHair ? 1f : 0.7f );
+						material.Set( "StreakShape", ofHair ? 0.15f : Math.Clamp( says?.GetFloat( "AnisotropicShape", 0.25f ) ?? 0.25f, 0.05f, 0.95f ) );
+						if ( ofHair ) material.Set( "StreakLift", Math.Clamp( says?.GetFloat( "PrimarySpecShift", 0f ) ?? 0f, -0.5f, 0.5f ) );
+					}
+					if ( ofSkin ) material.Set( "SkinSoft", 0.5f );
+
+					// A suit that glows in a colour of its own, in waves, as fast and as narrow as its file says.
+					if ( sparks )
+					{
+						var glow = ParseColor( says.Get( "SparksColor" ) );
+						float brightest = MathF.Max( glow.r, MathF.Max( glow.g, glow.b ) );
+						float strong = says.GetFloat( "SparksMultiplier", 0f );
+						if ( brightest > 0.02f && strong > 0.01f )
+						{
+							material.Set( "GlowColor", new Vector3( glow.r, glow.g, glow.b ) / brightest );
+							material.Set( "GlowStrength", Math.Clamp( 0.02f + strong * 0.006f, 0.05f, 0.15f ) );
+							material.Set( "GlowOnPicture", 0.2f );
+							// The suit's picture keeps its weave of cells in its fourth channel: the glow shows through
+							// that weave only, so the suit's surface stays seen between the cells.
+							material.Set( "GlowByFourth", 1f );
+							material.Set( "GlowPulse", Math.Clamp( says.GetFloat( "SparksFrequency", 0f ), 0f, 12f ) );
+							material.Set( "GlowPulseSharp", Math.Clamp( says.GetFloat( "SparksPow", 4f ), 1f, 12f ) );
+							material.Set( "GlowPulseStart", says.GetFloat( "SparksPhase", 0f ) );
+						}
+					}
+					if ( ofCloth && says is not null )
+					{
+						material.Set( "Nap", Math.Clamp( says.GetFloat( "FuzzynessStrength", 1f ) * 0.3f, 0f, 1f ) );
+						material.Set( "NapPower", Math.Clamp( 1f + says.GetFloat( "FuzzynessSmoothness", 2f ), 1.5f, 6f ) );
+					}
+				}
 
 				var hue = color is null ? tint : new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) );
+
+				// An eye: wet and smooth over all of it. Its iris is painted grey and coloured as its file says.
+				if ( eye )
+				{
+					bool iris = asks.Contains( "%IRIS", StringComparison.OrdinalIgnoreCase ) && !asks.Contains( "%IRIS_PARALAX", StringComparison.OrdinalIgnoreCase );
+					// The iris lies under the clear front of the eye, which does the shining: the iris itself is dull.
+					material.Set( "Roughness", Grey( (byte)( iris ? 240 : 30 ) ) );
+					material.Set( "Metalness", 0f );
+					var irisHue = ParseColor( says?.Get( "IrisColor" ) );
+					float most = MathF.Max( irisHue.r, MathF.Max( irisHue.g, irisHue.b ) );
+					if ( iris && most > 0.01f )
+					{
+						// Kept dark if the file has it dark, but never so dark the pattern of the iris is lost.
+						float lift = Math.Clamp( most * 1.5f, 0.2f, 1f ) / most;
+						hue = new Color( irisHue.r * lift, irisHue.g * lift, irisHue.b * lift );
+					}
+				}
+				// Hair is painted pale, and its file gives the colour it is dyed.
+				if ( ofHair && says?.Get( "HairColor" ) is { Length: > 0 } dyed ) hue = ParseColor( dyed );
 				material.Set( "TintColor", new Vector3( hue.r, hue.g, hue.b ) );
 				material.Set( "VertexShade", asksShade ? 1f : 0f );
 
@@ -1080,7 +1325,19 @@ public sealed class GameMount : BaseGameMount
 					material.Set( "Slide", new Vector2( laid.GetInt( "TexMod_UOscillatorType", 0 ) == 1 ? laid.GetFloat( "TexMod_UOscillatorRate", 0f ) : 0f, laid.GetInt( "TexMod_VOscillatorType", 0 ) == 1 ? laid.GetFloat( "TexMod_VOscillatorRate", 0f ) : 0f ) );
 				}
 
-				var pattern = fine is null ? null : LoadTexture( fine, false );
+				// A detail picture that is a relief goes on as fine bumps, at the repeat and strength the material gives,
+				// and never as colour: laid on as colour it would stain the surface the blue of a relief picture.
+				var fineRelief = fineBumps && fine is not null ? LoadTexture( fine, true ) : null;
+				material.Set( "DetailNormal", fineRelief ?? _flatNormal );
+				if ( fineRelief is not null )
+				{
+					var told = node.Child( "PublicParams" );
+					float bumpAcross = told?.GetFloat( "DetailBumpTillingU", 4f ) ?? 4f, bumpDown = told?.GetFloat( "DetailBumpTillingV", 4f ) ?? 4f;
+					material.Set( "FineBumpRepeats", new Vector2( MathF.Abs( bumpAcross ) < 0.001f ? 1f : bumpAcross, MathF.Abs( bumpDown ) < 0.001f ? 1f : bumpDown ) );
+					material.Set( "FineBumpStrength", Math.Clamp( ( told?.GetFloat( "DetailBumpScale", 1f ) ?? 1f ) * 0.6f, 0f, 1.6f ) );
+				}
+
+				var pattern = fine is null || fineBumps ? null : LoadTexture( fine, false );
 				material.Set( "Detail", pattern ?? Grey( 128 ) );
 				if ( pattern is not null )
 				{
@@ -1091,6 +1348,16 @@ public sealed class GameMount : BaseGameMount
 
 				float lit = node.GetFloat( "GlowAmount", 0f );
 				if ( lit >= 0.05f ) material.Set( "GlowStrength", 0.6f + Math.Clamp( lit, 0f, 1f ) * 1.4f );
+
+				// A picture whose fourth channel marks the glowing parts glows only there; one whose fourth channel
+				// marks the smooth parts is smoothed by it. Such a picture's fourth channel is not how solid it is.
+				if ( glowByFourth )
+				{
+					material.Set( "GlowByFourth", 1f );
+					if ( lit < 0.05f ) material.Set( "GlowStrength", 1.5f );
+				}
+
+				if ( smoothByFourth ) material.Set( "SmoothByFourth", 1f );
 
 				// Cut out by its picture, seen through, or drawn from both sides: this shader's switches go by their own names.
 				if ( alphaTest > 0f )
@@ -1114,14 +1381,76 @@ public sealed class GameMount : BaseGameMount
 
 				// Depth: the game's files say how deep; how high each point stands is taken from how bright the picture is
 				// there, which holds for planks, bricks and stones, whose gaps are dark.
-				var stands = asksDepth && diffuse is not null ? LoadHeight( diffuse ) : null;
+				var stands = asksDepth && diffuse is not null ? LoadHeight( diffuse, bump ) : null;
 				material.Set( "Height", stands ?? Grey( 255 ) );
 				if ( stands is not null )
 				{
 					var said = node.Child( "PublicParams" );
 					float deep = said?.GetFloat( "PomDisplacement", said.GetFloat( "ObmDisplacement", said.GetFloat( "BumpOffset", 0.02f ) ) ) ?? 0.02f;
 					material.Set( "Depth", Math.Clamp( MathF.Abs( deep ), 0.006f, 0.035f ) );
+					material.Set( "SelfShade", Math.Clamp( ( said?.GetFloat( "SelfShadowStrength", said.GetFloat( "ObmSelfShadowStrength", 3f ) ) ?? 3f ) * 0.2f, 0f, 0.85f ) );
 				}
+				return material;
+			}
+
+			if ( plant && ownPlant )
+			{
+				// Plants on the mount's own shader: it sways them by the clock alone, where the engine's plant shader
+				// waits for a wind that nothing in a scene sets, and it lets light through their leaves.
+				bool leaf = asks.Contains( "%LEAVES", StringComparison.OrdinalIgnoreCase ) || asks.Contains( "%GRASS", StringComparison.OrdinalIgnoreCase ) || alphaTest > 0f;
+				material.Set( "Roughness", Grey( 205 ) );
+				material.Set( "Metalness", 0f );
+				material.Set( "Detail", Grey( 128 ) );
+				material.Set( "Height", Grey( 255 ) );
+				material.Set( "DetailNormal", _flatNormal );
+				material.Set( "VertexShade", 0f );
+
+				var leafHue = color is null ? tint : new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) );
+				material.Set( "TintColor", new Vector3( leafHue.r, leafHue.g, leafHue.b ) );
+
+				if ( alphaTest > 0f )
+				{
+					// The surround of the leaves is made truly empty first, so the cut is clean at any distance.
+					if ( diffuse is not null && LoadLeafPicture( diffuse, alphaTest ) is { } cleanLeaves ) material.Set( "Color", cleanLeaves );
+					material.SetFeature( "CutOut", 1 );
+					material.Set( "CutOut", true );
+					material.Set( "CutAt", 0.3f );
+				}
+
+				if ( leaf )
+				{
+					material.SetFeature( "BothSides", 1 );
+					material.Set( "BothSides", true );
+
+					// No light is passed through the leaves: tried on a level's trees, even a little of what the engine
+					// offers for that lays a milky haze over a whole crown, and half of it turns the crown white.
+					material.Set( "LightThrough", 0f );
+
+					// Instead each light adds what comes through from behind a leaf, in the colour and strength its file gives.
+					var behind = ParseColor( says?.Get( "BackDiffuse" ) );
+					float passes = LeafLight * Math.Clamp( says?.GetFloat( "BackDiffuseMultiplier", 0f ) ?? 0f, 0f, 1.5f );
+					if ( passes > 0.01f && MathF.Max( behind.r, MathF.Max( behind.g, behind.b ) ) > 0.01f )
+					{
+						material.SetFeature( "OwnLight", 1 );
+						material.Set( "OwnLight", true );
+						material.Set( "BehindColor", new Vector3( behind.r, behind.g, behind.b ) * passes );
+						material.Set( "BehindFacing", Math.Clamp( says.GetFloat( "BackViewDep", 0.5f ), 0f, 1f ) );
+					}
+				}
+
+				ApplyEdge( material, says );
+				if ( asks.Contains( "%DETAIL_BENDING", StringComparison.OrdinalIgnoreCase ) && says is not null )
+				{
+					material.Set( "Flutter", PlantSway * Math.Clamp( MathF.Abs( says.GetFloat( "bendDetailLeafAmplitude", 0f ) ), 0f, 0.5f ) * 4.5f );
+					material.Set( "Bob", PlantSway * Math.Clamp( MathF.Abs( says.GetFloat( "bendDetailBranchAmplitude", 0f ) ), 0f, 0.5f ) * 9f );
+					material.Set( "BendPace", Math.Clamp( 0.6f + says.GetFloat( "bendDetailFrequency", 0.5f ) * 0.8f, 0.6f, 2.5f ) );
+				}
+				material.Set( "ShadeByFourth", Math.Clamp( says?.GetFloat( "VertexAOMultiplier", 0f ) ?? 0f, 0f, 1f ) );
+
+				// Every part of a plant leans alike for its height, so trunk, branches and leaves stay together.
+				material.Set( "Sway", PlantSway );
+				material.Set( "SwayPace", 0.8f );
+				material.Set( "ShineEnds", 3000f );
 				return material;
 			}
 
@@ -1196,7 +1525,8 @@ public sealed class GameMount : BaseGameMount
 
 			ApplyLaying( material, laid );
 			bool shaped = ApplyShine( material, shine, node, soft );
-			ApplyFineDetail( material, fine, fineLaid, node );
+			// The engine's own shader has no place here for a relief as detail; it is left off rather than laid on as colour.
+			if ( !fineBumps ) ApplyFineDetail( material, fine, fineLaid, node );
 			ApplyGlow( material, node, color is not null );
 
 			// Some materials say they glow in a colour of their own; here that is a faint even glow in that colour.
@@ -1223,7 +1553,10 @@ public sealed class GameMount : BaseGameMount
 			bool weapon = key.Contains( "/weapons/", StringComparison.OrdinalIgnoreCase );
 
 			// Painted and coated weapon parts only gleam a little; a mirror finish is for what the game calls metal outright.
-			float metalness = metal ? 0.85f : weapon ? Math.Clamp( 0.12f + reflects * 0.3f, 0f, 0.42f ) : 0f;
+			// A vehicle's body is painted sheet metal: called metal by the game, but with nothing around to mirror
+			// a true metal shows black, so it is given a painted finish that gleams a little.
+			bool vehicle = key.Contains( "/vehicles/", StringComparison.OrdinalIgnoreCase );
+			float metalness = vehicle ? ( metal ? 0.6f : 0.1f ) : metal ? 0.85f : weapon ? Math.Clamp( 0.12f + reflects * 0.3f, 0f, 0.42f ) : 0f;
 			if ( !soft && !leaves && ( metalness > 0f || tight > 0.05f ) )
 			{
 				Put( material, "Metalness", metalness );
@@ -1285,6 +1618,18 @@ public sealed class GameMount : BaseGameMount
 		if ( slideU != 0f || slideV != 0f ) Put( material, "TexCoordScrollSpeed", new Vector2( slideU, slideV ) );
 	}
 
+	/// <summary>How strongly the material shines seen straight on and how much more towards its edges. Call with the creation lock held.</summary>
+	static void ApplyEdge( Material material, XmlNode says )
+	{
+		if ( says is null || !says.Attributes.ContainsKey( "FresnelScale" ) ) return;
+		material.Set( "EdgeBase", Math.Clamp( says.GetFloat( "FresnelBias", 1f ), 0f, 1.5f ) );
+		material.Set( "EdgeGain", Math.Clamp( says.GetFloat( "FresnelScale", 1f ), 0f, 8f ) );
+		material.Set( "EdgePower", Math.Clamp( says.GetFloat( "FresnelPower", says.GetFloat( "FresnelPow", 4f ) ), 0.5f, 8f ) );
+	}
+
+	/// <summary>How much of the light its file gives comes through a leaf from behind: none at 0, all of it at 1.</summary>
+	public static float LeafLight { get; set; } = 1f;
+
 	readonly ConcurrentDictionary<string, Texture> _shines = new();
 
 	/// <summary>
@@ -1296,7 +1641,7 @@ public sealed class GameMount : BaseGameMount
 		if ( shine is null ) return false;
 
 		// Some materials keep how smooth they are apart from how bright they shine, in the picture's fourth channel.
-		bool apart = node.Get( "StringGenMask", "" ).Contains( "%GLOSS_MAP", StringComparison.OrdinalIgnoreCase );
+		bool apart = node.Get( "StringGenMask", "" ).Contains( "%SPECULARPOW_GLOSSALPHA", StringComparison.OrdinalIgnoreCase );
 		var rough = _shines.GetOrAdd( $"{shine}#{( apart ? 1 : 0 )}#{( soft ? 1 : 0 )}", _ =>
 		{
 			try
@@ -1377,6 +1722,48 @@ public sealed class GameMount : BaseGameMount
 	/// A material's colours with its separate picture of what is solid laid in as their see-through part.
 	/// Null when either can't be read.
 	/// </summary>
+	/// <summary>
+	/// The colours of a dark metal with the light its shine picture says it throws back added to them, where the
+	/// colours on their own are too dark to show anything. Null when they are bright enough as they are.
+	/// </summary>
+	Texture LoadMetalPaint( string colours, string shine )
+	{
+		return _shines.GetOrAdd( $"metalpaint:{colours}:{shine}", _ =>
+		{
+			try
+			{
+				var rgba = DecodePixels( colours, false, out int width, out int height );
+				var lit = DecodePixels( shine, false, out int litWidth, out int litHeight );
+				if ( rgba is null || lit is null || width == 0 || height == 0 || litWidth == 0 || litHeight == 0 ) return null;
+
+				long sum = 0;
+				for ( int i = 0; i < rgba.Length; i += 16 ) sum += rgba[i] + rgba[i + 1] + rgba[i + 2];
+				float mean = sum / ( rgba.Length / 16f * 3f );
+				if ( mean > 48f ) return null;
+
+				var pixels = new byte[rgba.Length];
+				for ( int y = 0; y < height; y++ )
+				{
+					int ly = y * litHeight / height;
+					for ( int x = 0; x < width; x++ )
+					{
+						int at = ( y * width + x ) * 4, from = ( ly * litWidth + x * litWidth / width ) * 4;
+						pixels[at] = (byte)Math.Min( rgba[at] + lit[from] * 0.5f, 255f );
+						pixels[at + 1] = (byte)Math.Min( rgba[at + 1] + lit[from + 1] * 0.5f, 255f );
+						pixels[at + 2] = (byte)Math.Min( rgba[at + 2] + lit[from + 2] * 0.5f, 255f );
+						pixels[at + 3] = rgba[at + 3];
+					}
+				}
+
+				return Texture.Create( width, height, ImageFormat.RGBA8888 ).WithName( AssetPath( "metalpaint/" + colours ) ).WithData( pixels ).WithMips().Finish();
+			}
+			catch ( Exception )
+			{
+				return null;
+			}
+		} );
+	}
+
 	Texture LoadCutout( string colours, string solid )
 	{
 		return _shines.GetOrAdd( $"cut:{colours}:{solid}", _ =>
@@ -1440,7 +1827,117 @@ public sealed class GameMount : BaseGameMount
 	/// How high each point of a surface stands, taken from how bright its picture is there and spread over the
 	/// whole range from lowest to highest. A stand-in for a height picture the game's files don't carry.
 	/// </summary>
-	Texture LoadHeight( string colours )
+	/// <summary>
+	/// How high each point of a surface stands, worked out from its relief picture where it has one. A relief
+	/// picture says which way the surface leans at each point; the heights are whatever surface leans that way
+	/// everywhere, found by going over the picture many times and letting each point settle between its
+	/// neighbours. Without a relief picture, or if that fails, the brightness of the colours stands in.
+	/// </summary>
+	Texture LoadHeight( string colours, string relief )
+	{
+		if ( relief is null ) return LoadHeightByLight( colours );
+
+		return _shines.GetOrAdd( $"height:{colours}:{relief}", _ =>
+		{
+			try
+			{
+				var leans = DecodePixels( relief, true, out int fullWidth, out int fullHeight );
+				if ( leans is null || fullWidth < 8 || fullHeight < 8 ) return LoadHeightByLight( colours );
+
+				// A quarter of a thousand points each way is plenty for a height picture, and keeps the settling quick.
+				int step = Math.Max( 1, Math.Max( fullWidth, fullHeight ) / 256 );
+				int width = fullWidth / step, height = fullHeight / step;
+				var slopeX = new float[width * height];
+				var slopeY = new float[width * height];
+				for ( int y = 0; y < height; y++ )
+				{
+					for ( int x = 0; x < width; x++ )
+					{
+						int from = ( y * step * fullWidth + x * step ) * 4;
+						float nx = leans[from] / 127.5f - 1f, ny = leans[from + 1] / 127.5f - 1f;
+						float nz = MathF.Max( leans[from + 2] / 127.5f - 1f, 0.25f );
+						slopeX[y * width + x] = -nx / nz;
+						slopeY[y * width + x] = -ny / nz;
+					}
+				}
+
+				// How much the leaning gathers or spreads at each point is what the heights have to answer for.
+				var gathers = new float[width * height];
+				for ( int y = 0; y < height; y++ )
+				{
+					int up = ( y + height - 1 ) % height, down = ( y + 1 ) % height;
+					for ( int x = 0; x < width; x++ )
+					{
+						int left = ( x + width - 1 ) % width, right = ( x + 1 ) % width;
+						gathers[y * width + x] = ( slopeX[y * width + right] - slopeX[y * width + left] ) * 0.5f + ( slopeY[down * width + x] - slopeY[up * width + x] ) * 0.5f;
+					}
+				}
+
+				// Each point settles to the mean of its four neighbours, less its share of the gathering; the picture
+				// is taken to repeat at its edges, as these pictures do on the surfaces they cover.
+				var stands = new float[width * height];
+				for ( int pass = 0; pass < 120; pass++ )
+				{
+					for ( int y = 0; y < height; y++ )
+					{
+						int up = ( y + height - 1 ) % height, down = ( y + 1 ) % height;
+						for ( int x = 0; x < width; x++ )
+						{
+							int left = ( x + width - 1 ) % width, right = ( x + 1 ) % width;
+							stands[y * width + x] = ( stands[y * width + left] + stands[y * width + right] + stands[up * width + x] + stands[down * width + x] - gathers[y * width + x] ) * 0.25f;
+						}
+					}
+				}
+
+				float low = float.MaxValue, high = float.MinValue;
+				foreach ( float value in stands ) { low = MathF.Min( low, value ); high = MathF.Max( high, value ); }
+				if ( high - low < 1e-5f ) return LoadHeightByLight( colours );
+
+				// Which way round a relief picture's leaning is written differs from one to the next. Gaps and
+				// creases are painted dark far more often than light, so the heights are turned over if they come
+				// out saying that the dark parts of the colours stand high.
+				var painted = DecodePixels( colours, false, out int paintWidth, out int paintHeight );
+				if ( painted is not null && paintWidth >= width && paintHeight >= height )
+				{
+					double sumH = 0, sumL = 0, sumHL = 0, sumHH = 0, sumLL = 0;
+					int count = 0;
+					for ( int y = 0; y < height; y += 2 )
+					{
+						for ( int x = 0; x < width; x += 2 )
+						{
+							int from = ( y * paintHeight / height * paintWidth + x * paintWidth / width ) * 4;
+							double light = painted[from] * 0.3 + painted[from + 1] * 0.59 + painted[from + 2] * 0.11;
+							double h = stands[y * width + x];
+							sumH += h; sumL += light; sumHL += h * light; sumHH += h * h; sumLL += light * light;
+							count++;
+						}
+					}
+
+					double together = sumHL / count - sumH / count * ( sumL / count );
+					if ( together < 0 )
+					{
+						for ( int i = 0; i < stands.Length; i++ ) stands[i] = high + low - stands[i];
+					}
+				}
+
+				var pixels = new byte[width * height * 4];
+				for ( int i = 0; i < stands.Length; i++ )
+				{
+					byte level = (byte)Math.Clamp( ( stands[i] - low ) / ( high - low ) * 255f, 0f, 255f );
+					pixels[i * 4] = pixels[i * 4 + 1] = pixels[i * 4 + 2] = level;
+					pixels[i * 4 + 3] = 255;
+				}
+
+				return Texture.Create( width, height, ImageFormat.RGBA8888 ).WithName( AssetPath( "height/" + relief ) ).WithData( pixels ).WithMips().Finish();
+			}
+			catch ( Exception )
+			{
+				return LoadHeightByLight( colours );
+			}
+		} );
+	}
+
+	Texture LoadHeightByLight( string colours )
 	{
 		return _shines.GetOrAdd( $"height:{colours}", _ =>
 		{
@@ -1478,6 +1975,15 @@ public sealed class GameMount : BaseGameMount
 
 	/// <summary>Make materials that ask for vertex shading with this mount's own shader. Off, they are made like the rest and go without it.</summary>
 	public static bool UseOwnShader { get; set; } = true;
+
+	/// <summary>Make plants with the mount's own shader, which sways them without a wind. Off, they are made with the engine's plant shader and stand nearly still.</summary>
+	public static bool PlantsOnOwnShader { get; set; } = true;
+
+	/// <summary>Use the mount's own shader on weapons, characters and vehicles too, wherever a material asks for something only it can do. Off, only props, buildings and nature get it.</summary>
+	public static bool OwnShaderEverywhere { get; set; } = true;
+
+	/// <summary>How far plants lean to and fro: none at 0, gentle at 1.</summary>
+	public static float PlantSway { get; set; } = 1f;
 
 	/// <summary>Make plants with the engine's own plant shader. Off, they are made like everything else and stand still.</summary>
 	public static bool UsePlantShader { get; set; } = true;
@@ -1535,7 +2041,7 @@ public sealed class GameMount : BaseGameMount
 			try
 			{
 				var data = ReadFile( file );
-				if ( data is not null ) database = new Formats.DbaFile( data );
+				if ( data is not null ) database = new Formats.DbaFile( data, file );
 			}
 			catch ( Exception e )
 			{

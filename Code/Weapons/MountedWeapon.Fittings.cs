@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Sandbox;
+using Sandbox.Rendering;
+using CrysisMount.Formats;
+using CrysisMount.Hud;
 
 namespace CrysisMount.Weapons;
 
@@ -22,7 +25,6 @@ public sealed partial class MountedWeapon
 	[Sync] public string Fitted { get; set; } = "";
 
 	bool _fitting;
-	int _choice;
 	TimeSince _sinceFitting;
 	readonly Dictionary<string, GameObject> _shown = new();
 	readonly Dictionary<string, Rotation> _seats = new();
@@ -59,24 +61,7 @@ public sealed partial class MountedWeapon
 
 	bool HasLamp => Accessories.Any( x => IsFitted( NameOf( x ) ) && NameOf( x ).Contains( "LAM", StringComparison.OrdinalIgnoreCase ) );
 
-	void Toggle( string entry )
-	{
-		string name = NameOf( entry );
-		var fitted = Fitted.Split( ',', StringSplitOptions.RemoveEmptyEntries ).ToList();
-
-		if ( !fitted.Remove( name ) )
-		{
-			// One thing per mounting point.
-			foreach ( var other in Accessories )
-				if ( Bone( other ) == Bone( entry ) ) fitted.Remove( NameOf( other ) );
-			fitted.Add( name );
-		}
-
-		Fitted = string.Join( ",", fitted );
-		Play( $"mount://{GameMount.MountIdent}/sounds/weapons/weapons_accessories/change_firemode_01.vsnd", 0.8f, 1f );
-	}
-
-	/// <summary>Raise the weapon to fit things to it, or lower it again.</summary>
+/// <summary>Raise the weapon to fit things to it, or lower it again.</summary>
 	public void SetFitting( bool fitting )
 	{
 		if ( _fitting == fitting ) return;
@@ -95,28 +80,16 @@ public sealed partial class MountedWeapon
 
 			if ( _fitting )
 			{
-				if ( Input.Keyboard.Pressed( "up" ) ) _choice = (_choice + Accessories.Count - 1) % Accessories.Count;
-				if ( Input.Keyboard.Pressed( "down" ) ) _choice = (_choice + 1) % Accessories.Count;
-				if ( Input.Keyboard.Pressed( "enter" ) ) Toggle( Accessories[_choice] );
-
-				// The list can be worked with the mouse as well: the row under the pointer is the chosen one,
-				// and a click fits it or takes it off.
 				Mouse.Visibility = MouseVisibility.Visible;
 				_pointerShown = true;
-				int under = RowUnder( Mouse.Position );
-				if ( under >= 0 )
-				{
-					_choice = under;
-					if ( Input.Pressed( "attack1" ) ) Toggle( Accessories[_choice] );
-				}
 
-				DrawFittingList();
+				UpdateFittingScreen();
 			}
 			else if ( _pointerShown )
 			{
-				// Handed back only once, so that nothing else's wish for the pointer is overruled every frame.
 				_pointerShown = false;
 				Mouse.Visibility = MouseVisibility.Auto;
+				CloseFittingScreen();
 			}
 		}
 
@@ -548,62 +521,430 @@ public sealed partial class MountedWeapon
 			_pointerShown = false;
 			Mouse.Visibility = MouseVisibility.Auto;
 		}
+		CloseFittingScreen();
 	}
 
 	bool _pointerShown;
 
-	/// <summary>Where the list stands on the screen: its left edge, its top, how wide it is and how tall a row.</summary>
-	(float Left, float Top, float Width, float RowHeight) ListPlace()
+	/// <summary>
+	/// The game's own accessory screen, read out of its files and played as it is: each attachment point gets a
+	/// copy of the movie's slot template at the place the game's layout file names, and each accessory that fits
+	/// there a copy of the movie's item template. Nothing of the screen is drawn here; the movie draws itself.
+	/// </summary>
+	new sealed class Slot
 	{
-		float scale = Screen.Height / 1080f;
-		float rowHeight = 34f * scale, width = 300f * scale;
-		return (Screen.Width * 0.5f - width - 120f * scale, Screen.Height * 0.5f - Accessories.Count * rowHeight * 0.5f, width, rowHeight);
+		public string Bone;
+		public List<int> Indices;
+		public MovieScreen Screen;
+		public GfxFile.Affine Place;
+		public MovieClip.Item Item;
+		public readonly List<MovieClip.Item> Options = new();
+		public Vector2 Offset;
+		public Vector2 At = new( float.NaN, float.NaN );
+
+		/// <summary>The left movie's own number, for a slot whose movie keeps none (the right-hand one), and where it stands in its template.</summary>
+		public MovieClip.Item Number;
+		public GfxFile.Affine NumberPlace, NumberMatrix;
 	}
 
-	/// <summary>Which row of the list a point of the screen lies on, or -1 for none.</summary>
-	int RowUnder( Vector2 point )
+	List<Slot> _slots;
+	MovieScreen _leftScreen, _rightScreen;
+	int _hoveredSlot = -1, _hoveredOption = -1;
+
+	const string LeftMovie = "libs/ui/hud_weaponaccessories.gfx";
+	const string RightMovie = "libs/ui/hud_weaponaccessoriesright.gfx";
+
+	/// <summary>The bar of the item template, in its own twips (the movie's shape 2).</summary>
+	static readonly Rect ItemBar = new( 100f, 0f, 4480f, 442f );
+
+	/// <summary>Where the game puts each attachment point's slot against the point itself, per weapon, from libs/ui/weaponaccessories.xml.</summary>
+	static Dictionary<string, Dictionary<string, Vector2>> _layout;
+
+	static Dictionary<string, Vector2> LayoutFor( string weapon )
 	{
-		var (left, top, width, rowHeight) = ListPlace();
-		if ( point.x < left || point.x > left + width || point.y < top ) return -1;
-		int row = (int)( ( point.y - top ) / rowHeight );
-		return row < Accessories.Count ? row : -1;
+		if ( _layout is null )
+		{
+			_layout = new( StringComparer.OrdinalIgnoreCase );
+			var data = GameMount.Current?.ReadFile( "libs/ui/weaponaccessories.xml" );
+			if ( data is not null )
+			{
+				Dictionary<string, Vector2> current = null;
+				var text = System.Text.Encoding.UTF8.GetString( data );
+				foreach ( System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches( text,
+					@"<(\w+)\s+X=""(-?[\d.]+)""\s+Y=""(-?[\d.]+)""\s*/>|<(\w+)>" ) )
+				{
+					if ( m.Groups[4].Success )
+					{
+						current = new Dictionary<string, Vector2>( StringComparer.OrdinalIgnoreCase );
+						_layout[m.Groups[4].Value] = current;
+					}
+					else if ( current is not null )
+					{
+						current[m.Groups[1].Value] = new Vector2(
+							float.Parse( m.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture ),
+							float.Parse( m.Groups[3].Value, System.Globalization.CultureInfo.InvariantCulture ) );
+					}
+				}
+			}
+		}
+
+		var key = ( weapon ?? "" ).Replace( " ", "" );
+		return _layout.TryGetValue( key, out var found ) ? found : null;
 	}
 
-	/// <summary>The list of what can be fitted, beside the raised weapon.</summary>
-	void DrawFittingList()
+	/// <summary>The clip the movie keeps its slot template in, the template, and where that clip stands on the stage.</summary>
+	static (MovieClip Parent, MovieClip.Item Template, GfxFile.Affine Place) FindTemplate( MovieClip clip, GfxFile.Affine place )
+	{
+		foreach ( var item in clip.Items.Values )
+		{
+			if ( string.Equals( item.Name, "SlotTemplate", StringComparison.OrdinalIgnoreCase ) ) return (clip, item, place);
+			if ( item.Clip is null ) continue;
+			var deeper = FindTemplate( item.Clip, item.Matrix.Then( place ) );
+			if ( deeper.Parent is not null ) return deeper;
+		}
+		return default;
+	}
+
+	static MovieClip.Item Copy( GfxFile movie, MovieClip.Item template, int depth, GfxFile.Affine matrix ) => new()
+	{
+		Depth = depth,
+		Character = template.Character,
+		Clip = template.Clip is null ? null : new MovieClip( movie, template.Clip.Definition ),
+		Matrix = matrix,
+		Multiply = template.Multiply,
+		Name = template.Name,
+	};
+
+	void BuildSlots()
+	{
+		_slots = new List<Slot>();
+		_leftScreen = MovieScreen.Open( LeftMovie );
+		_rightScreen = MovieScreen.Open( RightMovie ) ?? _leftScreen;
+		if ( _leftScreen is null ) return;
+
+		var layout = LayoutFor( DisplayName );
+		var byBone = new Dictionary<string, Slot>( StringComparer.OrdinalIgnoreCase );
+		for ( int i = 0; i < Accessories.Count; i++ )
+		{
+			string bone = Bone( Accessories[i] );
+			if ( !byBone.TryGetValue( bone, out var slot ) )
+			{
+				slot = new Slot { Bone = bone, Indices = new List<int>() };
+				if ( layout is not null && layout.TryGetValue( bone, out var offset ) ) slot.Offset = offset;
+				byBone[bone] = slot;
+				_slots.Add( slot );
+			}
+			slot.Indices.Add( i );
+		}
+
+		foreach ( var screen in new[] { _leftScreen, _rightScreen }.Distinct() )
+		{
+			screen.Detail = 0.6f;
+			var (_, template, _) = FindTemplate( screen.Root, GfxFile.Affine.Identity );
+			if ( template is not null ) template.Hidden = true;
+		}
+	}
+
+	/// <summary>Put each slot's copy of the template where its attachment point is on the screen, on the side it opens to.</summary>
+	void PlaceSlots( float scale, Rect stage )
+	{
+		var camera = Scene.Camera;
+		var renderer = ViewModel.IsValid() ? ViewModel.Components.Get<SkinnedModelRenderer>( FindMode.EverythingInSelfAndDescendants ) : null;
+		if ( !camera.IsValid() || !renderer.IsValid() ) return;
+
+		var points = new Vector2[_slots.Count];
+		float middle = 0f;
+		for ( int s = 0; s < _slots.Count; s++ )
+		{
+			points[s] = renderer.TryGetBoneTransform( _slots[s].Bone, out var bone )
+				? camera.PointToScreenPixels( bone.Position )
+				: new Vector2( Screen.Width * 0.5f, Screen.Height * 0.5f );
+			middle += points[s].x / _slots.Count;
+		}
+		if ( _slots.Count < 2 ) middle = Screen.Width * 0.5f;
+
+		for ( int s = 0; s < _slots.Count; s++ )
+		{
+			var slot = _slots[s];
+			// The layout file measures in the movie's pixels.
+			var at = points[s] / scale + slot.Offset;
+
+			// A list opens away from the weapon, unless it would run off that edge of the screen.
+			const float ListWidth = 330f;
+			bool right = points[s].x >= middle;
+			if ( right && at.x + ListWidth > stage.Width ) right = false;
+			else if ( !right && at.x - ListWidth < 0f ) right = true;
+
+			var screen = right ? _rightScreen : _leftScreen;
+			if ( slot.Item is not null && slot.Screen != screen ) Unplace( slot );
+			var twips = new Vector2( ( at.x + stage.Left ) * 20f, at.y * 20f );
+
+			if ( slot.Item is null )
+			{
+				var (parent, template, place) = FindTemplate( screen.Root, GfxFile.Affine.Identity );
+				if ( template is null ) continue;
+
+				slot.Screen = screen;
+				slot.Place = place;
+				slot.Item = Copy( screen.Movie, template, 1000 + s, template.Matrix );
+				parent.Items[slot.Item.Depth] = slot.Item;
+
+				var option = slot.Item.Clip?.Find( "ItemTemplate" );
+				if ( option is not null )
+				{
+					option.Hidden = true;
+					for ( int k = 0; k < slot.Indices.Count; k++ )
+					{
+						var matrix = option.Matrix;
+						matrix.Ty += k * ( ItemBar.Height + 40f ) * option.Matrix.D;
+						var copy = Copy( screen.Movie, option, 100 + k, matrix );
+						slot.Item.Clip.Items[copy.Depth] = copy;
+						slot.Options.Add( copy );
+					}
+				}
+
+				var controller = slot.Item.Clip?.Find( "Controller_Button" );
+				if ( controller is not null ) controller.Hidden = true;
+				foreach ( var number in slot.Item.Clip?.FindAll( "numberName" ) ?? Enumerable.Empty<MovieClip.Item>() )
+					if ( number.Clip is null ) number.Text = $"{s + 1}";
+
+				// The right-hand movie keeps no number on its slot; the left one's stands in, where it would stand on a left slot.
+				if ( slot.Item.Clip?.Find( "numberName" ) is null && screen != _leftScreen )
+				{
+					var (leftParent, leftTemplate, leftPlace) = FindTemplate( _leftScreen.Root, GfxFile.Affine.Identity );
+					var own = leftTemplate?.Clip?.Items.Values.FirstOrDefault( x => string.Equals( x.Name, "numberName", StringComparison.OrdinalIgnoreCase ) );
+					if ( own is not null )
+					{
+						slot.Number = Copy( _leftScreen.Movie, own, 2000 + s, own.Matrix );
+						slot.NumberMatrix = own.Matrix;
+						slot.NumberPlace = leftPlace;
+						leftParent.Items[slot.Number.Depth] = slot.Number;
+						foreach ( var number in slot.Number.Clip?.FindAll( "numberName" ) ?? Enumerable.Empty<MovieClip.Item>() )
+							if ( number.Clip is null ) number.Text = $"{s + 1}";
+						_leftScreen.Touch();
+					}
+				}
+
+				screen.Touch();
+			}
+
+			if ( ( slot.At - twips ).Length < 10f ) continue;
+			slot.At = twips;
+
+			// From the stage back into the clip the template stands in.
+			if ( !slot.Place.Invert( out var back ) ) continue;
+			var m = slot.Item.Matrix;
+			m.Tx = back.A * twips.x + back.C * twips.y + back.Tx;
+			m.Ty = back.B * twips.x + back.D * twips.y + back.Ty;
+			slot.Item.Matrix = m;
+			screen.Touch();
+
+			if ( slot.Number is not null && slot.NumberPlace.Invert( out var numberBack ) )
+			{
+				var n = slot.NumberMatrix;
+				n.Tx += numberBack.A * twips.x + numberBack.C * twips.y + numberBack.Tx;
+				n.Ty += numberBack.B * twips.x + numberBack.D * twips.y + numberBack.Ty;
+				slot.Number.Matrix = n;
+				_leftScreen.Touch();
+			}
+		}
+	}
+
+	void Unplace( Slot slot )
+	{
+		if ( slot.Item is null ) return;
+		var (parent, _, _) = FindTemplate( slot.Screen.Root, GfxFile.Affine.Identity );
+		parent?.Items.Remove( slot.Item.Depth );
+		slot.Item = null;
+
+		if ( slot.Number is not null )
+		{
+			var (leftParent, _, _) = FindTemplate( _leftScreen.Root, GfxFile.Affine.Identity );
+			leftParent?.Items.Remove( slot.Number.Depth );
+			slot.Number = null;
+			_leftScreen.Touch();
+		}
+		slot.Options.Clear();
+		slot.At = new Vector2( float.NaN, float.NaN );
+		slot.Screen.Touch();
+	}
+
+	/// <summary>Show on each item what it is and whether it is fitted, with the movie's own states for it.</summary>
+	void MarkSlots()
+	{
+		for ( int s = 0; s < _slots.Count; s++ )
+		{
+			var slot = _slots[s];
+			if ( slot.Item is null ) continue;
+			bool changed = false;
+
+			var circle = slot.Item.Clip?.Find( "Circle" )?.Clip;
+			if ( circle is not null )
+			{
+				circle.Playing = false;
+				int want = s == _hoveredSlot ? 1 : 0;
+				if ( circle.Frame != want ) { circle.GotoLabel( want == 1 ? "Over" : "Off", false ); changed = true; }
+			}
+
+			for ( int k = 0; k < slot.Options.Count; k++ )
+			{
+				var under = slot.Options[k].Clip?.Find( "Button_under" );
+				if ( under?.Clip is null ) continue;
+				under.Clip.Playing = false;
+
+				string name = NameOf( Accessories[slot.Indices[k]] );
+				bool lit = IsFitted( name ) || ( s == _hoveredSlot && k == _hoveredOption );
+				int want = lit ? 1 : 0;
+				if ( under.Clip.Frame != want ) { under.Clip.Hold( want ); changed = true; }
+
+				// The lit state swaps the label for one of its own without a name, so the words go on whatever text stands there.
+				string words = GameText( name ) ?? name.ToUpperInvariant();
+				foreach ( var item in under.Clip.Items.Values )
+				{
+					if ( item.Clip is not null || item.Text == words ) continue;
+					if ( item.Character != 0 && slot.Screen.Movie.Texts.ContainsKey( item.Character ) ) { item.Text = words; changed = true; }
+				}
+			}
+
+			if ( changed ) slot.Screen.Touch();
+		}
+	}
+
+	/// <summary>Which item of which slot lies under a point of the screen.</summary>
+	(int Slot, int Option) OptionUnder( Vector2 point, float scale, Rect stage )
+	{
+		if ( _slots is null ) return (-1, -1);
+
+		for ( int s = 0; s < _slots.Count; s++ )
+		{
+			var slot = _slots[s];
+			if ( slot.Item is null ) continue;
+
+			for ( int k = 0; k < slot.Options.Count; k++ )
+			{
+				var toStage = slot.Options[k].Matrix.Then( slot.Item.Matrix ).Then( slot.Place );
+				Vector2 Corner( float x, float y )
+				{
+					float tx = toStage.A * x + toStage.C * y + toStage.Tx, ty = toStage.B * x + toStage.D * y + toStage.Ty;
+					return new Vector2( ( tx / 20f - stage.Left ) * scale, ty / 20f * scale );
+				}
+
+				var a = Corner( ItemBar.Left, ItemBar.Top );
+				var b = Corner( ItemBar.Right, ItemBar.Bottom );
+				var rect = new Rect( MathF.Min( a.x, b.x ), MathF.Min( a.y, b.y ), MathF.Abs( b.x - a.x ), MathF.Abs( b.y - a.y ) );
+				if ( rect.IsInside( point ) ) return (s, k);
+			}
+		}
+
+		return (-1, -1);
+	}
+
+	/// <summary>Fit the clicked accessory in place of whatever else sits on that point, or take it off when it is already on.</summary>
+	void Choose( int slotIndex, int option )
+	{
+		if ( _slots is null || slotIndex < 0 || slotIndex >= _slots.Count ) return;
+		var slot = _slots[slotIndex];
+		if ( option < 0 || option >= slot.Indices.Count ) return;
+
+		string name = NameOf( Accessories[slot.Indices[option]] );
+		bool on = IsFitted( name );
+
+		var fitted = Fitted.Split( ',', StringSplitOptions.RemoveEmptyEntries ).ToList();
+		foreach ( int idx in slot.Indices ) fitted.Remove( NameOf( Accessories[idx] ) );
+		if ( !on ) fitted.Add( name );
+
+		Fitted = string.Join( ",", fitted );
+		Play( $"mount://{GameMount.MountIdent}/sounds/weapons/weapons_accessories/change_firemode_01.vsnd", 0.8f, 1f );
+	}
+
+	/// <summary>The movie's stage as it stands on this screen: its height fills the screen, its middle in the middle.</summary>
+	static (float Scale, Rect Stage) StageOnScreen()
+	{
+		float scale = Screen.Height / 768f;
+		float wide = Screen.Width / scale;
+		return (scale, new Rect( 683f - wide * 0.5f, 0f, wide, 768f ));
+	}
+
+	void UpdateFittingScreen()
 	{
 		var camera = Scene.Camera;
 		if ( !camera.IsValid() ) return;
-
-		float scale = Screen.Height / 1080f;
-		var (left, top, width, rowHeight) = ListPlace();
-		float fade = Math.Min( 1f, _sinceFitting * 5f );
-
-		using var painter = camera.BeginHud();
-		painter.Opacity = fade;
-
-		for ( int i = 0; i < Accessories.Count; i++ )
+		if ( !ViewModel.IsValid() ) return;
+		if ( _slots is null ) BuildSlots();
+		if ( _leftScreen is null )
 		{
-			string name = NameOf( Accessories[i] );
-			bool on = IsFitted( name ), chosen = i == _choice;
-			var row = new Rect( left, top + i * rowHeight, width, rowHeight - 4f * scale );
-
-			painter.Fill = Color.Black.WithAlpha( chosen ? 0.6f : 0.3f );
-			painter.Rect( row, 3f * scale );
-
-			painter.Fill = on ? new Color( 0.35f, 0.85f, 0.78f ) : Color.White.WithAlpha( 0.25f );
-			painter.Rect( new Rect( row.Left + 8f * scale, row.Top + 8f * scale, 14f * scale, row.Height - 16f * scale ), 2f * scale );
-
-			painter.TextStyle = TextStyle.Default with
-			{
-				FontSize = 16f * scale,
-				Color = chosen ? Color.White : Color.White.WithAlpha( 0.65f ),
-				Alignment = TextFlag.LeftCenter,
-			};
-			painter.Text( name, new Rect( row.Left + 32f * scale, row.Top, row.Width - 40f * scale, row.Height ) );
+			_slots = null;
+			return;
 		}
 
-		painter.TextStyle = TextStyle.Default with { FontSize = 13f * scale, Color = Color.White.WithAlpha( 0.5f ), Alignment = TextFlag.LeftTop };
-		painter.Text( "Click  ·  ↑ ↓  Enter  ·  T", new Rect( left, top + Accessories.Count * rowHeight + 6f * scale, width, 24f * scale ) );
+		var (scale, stage) = StageOnScreen();
+		PlaceSlots( scale, stage );
+
+		(_hoveredSlot, _hoveredOption) = OptionUnder( Mouse.Position, scale, stage );
+		if ( _hoveredSlot >= 0 && Input.Pressed( "attack1" ) ) Choose( _hoveredSlot, _hoveredOption );
+
+		MarkSlots();
+
+		float fade = Math.Min( 1f, _sinceFitting * 5f );
+		var dest = new Rect( 0f, 0f, Screen.Width, Screen.Height );
+		// The left movie goes on top: it carries the numbers of the right-hand slots too.
+		if ( _rightScreen != _leftScreen ) _rightScreen.Draw( camera.Hud, stage, dest, fade );
+		_leftScreen.Draw( camera.Hud, stage, dest, fade );
+
+		BlurBehind( camera, fade );
+	}
+
+	DepthOfField _blurBehind;
+
+	/// <summary>
+	/// While the weapon is held up to be fitted the world behind it goes out of focus, as in the game, and the
+	/// weapon stays sharp. The game does this in its engine code rather than in any file, so it is the engine's
+	/// own depth of field here.
+	/// </summary>
+	void BlurBehind( CameraComponent camera, float amount )
+	{
+		if ( !_blurBehind.IsValid() )
+		{
+			_blurBehind = camera.GameObject.Components.Create<DepthOfField>();
+			_blurBehind.Flags |= ComponentFlags.NotSaved | ComponentFlags.Hidden;
+			_blurBehind.FrontBlur = false;
+			_blurBehind.BackBlur = true;
+			_blurBehind.FocalDistance = 30f;
+			_blurBehind.FocusRange = 70f;
+		}
+
+		_blurBehind.BlurSize = 30f * amount;
+	}
+
+	void CloseFittingScreen()
+	{
+		if ( _blurBehind.IsValid() ) _blurBehind.Destroy();
+		_blurBehind = null;
+		_slots = null;
+		_leftScreen = _rightScreen = null;
+		_hoveredSlot = _hoveredOption = -1;
+	}
+
+	static Dictionary<string, string> _texts;
+
+	/// <summary>What the game shows on screen for one of its names, from its English text table; null when it has none.</summary>
+	static string GameText( string key )
+	{
+		if ( _texts is null )
+		{
+			var data = GameMount.Current?.ReadFile( "languages/game_text_messages.xml" );
+			if ( data is null ) return null;
+
+			_texts = new( StringComparer.OrdinalIgnoreCase );
+			var table = System.Text.Encoding.UTF8.GetString( data );
+			foreach ( System.Text.RegularExpressions.Match row in System.Text.RegularExpressions.Regex.Matches( table, @"<Row\b.*?</Row>", System.Text.RegularExpressions.RegexOptions.Singleline ) )
+			{
+				var cells = System.Text.RegularExpressions.Regex.Matches( row.Value, @"<Data[^>]*>(.*?)</Data>", System.Text.RegularExpressions.RegexOptions.Singleline );
+				if ( cells.Count < 2 ) continue;
+				_texts.TryAdd( cells[0].Groups[1].Value.Trim(), System.Net.WebUtility.HtmlDecode( cells[1].Groups[1].Value.Trim() ) );
+			}
+		}
+
+		return _texts.TryGetValue( key, out var text ) && text.Length > 0 ? text : null;
 	}
 }

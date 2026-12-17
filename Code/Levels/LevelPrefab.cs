@@ -169,7 +169,10 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 			var sky = Material.Load( "materials/skybox/skybox_day_01.vmat" );
 			if ( sky.IsValid() )
 			{
-				var skyBox = new GameObject( root, true, "Sky" ).AddComponent<SkyBox2D>();
+				// Surroundings for the level's metals and glass to mirror.
+			new GameObject( root, true, "Reflections" ).AddComponent<ReflectionSource>();
+
+			var skyBox = new GameObject( root, true, "Sky" ).AddComponent<SkyBox2D>();
 				skyBox.SkyMaterial = sky;
 				skyBox.SkyIndirectLighting = true;
 			}
@@ -800,7 +803,7 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 							}
 							else
 							{
-								var vertex = new Vertex( position, facing, new Vector4( along, 1f ), new Vector2( ( x - squareX ) / look.Period, ( y - squareY ) / look.Period ) );
+								var vertex = new Vertex( position, facing, new Vector4( along, -1f ), new Vector2( ( x - squareX ) / look.Period, ( y - squareY ) / look.Period ) );
 								vertex.TexCoord1 = new Vector4( uv.x, uv.y, 0f, 0f );
 								layer.Vertices.Add( vertex );
 							}

@@ -55,6 +55,7 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 	RealTimeSince _sinceSwitch = 10f;
 	RealTimeSince _sinceHit = 10f;
 	bool _wasVeiled;
+	bool _recharging;
 	bool _lowWarned;
 
 	public static ExoSuit Of( GameObject holder )
@@ -88,8 +89,15 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 	protected override void OnStart()
 	{
 		_player = Components.Get<PlayerController>( FindMode.EverythingInSelfAndAncestors );
-		PlaySound( "interface/interface_combined/energy_restoring", 0.7f );
+		TakeGameSettings();
 		_sinceSwitch = 0f;
+
+		// Putting the suit on starts it up as the game does: its readout runs, and it names the mode it starts in.
+		if ( !IsProxy )
+		{
+			PlaySound( "interface/interface_combined/hud_activate_01", 0.8f );
+			PlayModeChange( Mode );
+		}
 	}
 
 	protected override void OnDisabled()
@@ -98,6 +106,8 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 		SetVeilLook( false );
 		StopSounds();
 		HideModePanels( false );
+		CloseQuickMenu( false );
+		ClearModeEffects();
 	}
 
 	/// <summary>
@@ -117,6 +127,8 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 			SuitMode.Force => "interface/interface_combined/suit_strength_activate_04",
 			_ => "interface/interface_combined/cloak_activate",
 		}, 0.9f );
+
+		if ( !IsProxy ) PlayModeChange( mode );
 	}
 
 	/// <summary>
@@ -155,11 +167,14 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 
 		if ( IsProxy ) return;
 
-		if ( Input.Keyboard.Pressed( "h" ) )
+		if ( Input.Keyboard.Pressed( "h" ) && !_menuOpen )
 			SetMode( (SuitMode)(((int)Mode + 1) % 4) );
 
 		Simulate();
+		Heal();
+		DrawModeEffects();
 		if ( !DrawGameScreen() ) DrawDisplay();
+		UpdateQuickMenu();
 	}
 
 	void Simulate()
@@ -200,13 +215,17 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 			PlaySound( "interface/interface_combined/energy_off", 0.9f );
 			Mode = SuitMode.Guard;
 			_sinceSwitch = 0f;
+			PlayModeChange( Mode );
 		}
 
-		if ( _sinceSpent > RechargeDelay && Energy < MaxEnergy )
+		bool recharging = _sinceSpent > RechargeDelay && Energy < MaxEnergy;
+		if ( recharging && !_recharging ) PlaySound( "interface/interface_combined/energy_restoring", 0.6f );
+		_recharging = recharging;
+		if ( recharging )
 			Energy = MathF.Min( MaxEnergy, Energy + RechargeRate * Time.Delta );
 
 		bool low = Energy < 20f;
-		if ( low && !_lowWarned ) PlaySound( "interface/interface_combined/menu_negative", 0.5f );
+		if ( low && !_lowWarned ) PlayLowEnergy();
 		_lowWarned = low;
 	}
 
@@ -234,6 +253,7 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 	{
 		if ( e.Victim != GameObject && !( e.Victim.IsValid() && e.Victim.IsDescendant( GameObject ) ) ) return;
 		if ( e.Cancelled || e.AcceptedDamage <= 0f ) return;
+		Hurt();
 
 		// Guard stops everything it has energy for; the other modes only take the edge off.
 		float share = Mode == SuitMode.Guard ? 1f : 0.3f;
@@ -242,6 +262,16 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 
 		e.AcceptedDamage -= absorbed;
 		TakeHit( absorbed );
+	}
+
+	/// <summary>The wearer was hurt: healing waits, and the veil pays for being hit, as the game's settings say.</summary>
+	[Rpc.Owner]
+	void Hurt()
+	{
+		_sinceHurt = 0f;
+		if ( !IsVeiled ) return;
+		Spend( VeilHitCost );
+		PlaySound( "interface/interface_combined/hud_cloak_feedback", 0.8f );
 	}
 
 	[Rpc.Owner]

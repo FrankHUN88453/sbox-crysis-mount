@@ -102,12 +102,17 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 
 	protected override void OnDisabled()
 	{
+		if ( _held is not null ) LetGo( Vector3.Zero, false );
+		if ( _carried is not null ) PutDown( Vector3.Zero );
+		RemoveGrabHand();
 		RestoreSpeeds();
 		SetVeilLook( false );
 		StopSounds();
 		HideModePanels( false );
 		CloseQuickMenu( false );
 		ClearModeEffects();
+		ClearRadar();
+		RestoreBody();
 	}
 
 	/// <summary>
@@ -158,6 +163,7 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 	protected override void OnUpdate()
 	{
 		if ( !_player.IsValid() ) _player = Components.Get<PlayerController>( FindMode.EverythingInSelfAndAncestors );
+		UpdateBody();
 
 		if ( IsVeiled != _wasVeiled )
 		{
@@ -178,6 +184,9 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 		DrawHitEdges();
 		if ( !DrawGameScreen() ) DrawDisplay();
 		UpdateQuickMenu();
+		UpdateGrenades();
+		UpdateGrab();
+		UpdateCarry();
 	}
 
 	void Simulate()
@@ -249,6 +258,7 @@ public sealed partial class ExoSuit : Component, Component.IDamageable.IEvents
 	{
 		var wearer = _player.IsValid() ? _player.GameObject : GameObject;
 		CloakLook.Set( wearer, veiled );
+		VeilLegs( veiled );
 		if ( veiled ) CloakLook.Feed( 0f );
 	}
 

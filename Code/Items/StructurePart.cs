@@ -34,6 +34,10 @@ public sealed class StructurePart : Component, Component.IDamageable
 		var renderer = Components.Get<ModelRenderer>();
 		var centre = renderer.IsValid() && renderer.Model.IsValid() ? WorldTransform.PointToWorld( renderer.Model.Bounds.Center ) : WorldPosition;
 
+		// Standing, it was stood against as its own triangles, which a moving body cannot be: it falls as one solid shape.
+		var collider = Components.Get<ModelCollider>();
+		if ( collider.IsValid() && renderer.IsValid() && renderer.Model.IsValid() ) collider.Model = renderer.Model;
+
 		var body = Components.GetOrCreate<Rigidbody>();
 		body.Velocity = ( ( centre - from ).Normal + Vector3.Up * 0.25f ) * ( 60f + force * 1.5f );
 		body.AngularVelocity = Vector3.Random * 3f;

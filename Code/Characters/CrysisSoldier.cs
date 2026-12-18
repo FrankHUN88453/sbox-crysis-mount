@@ -47,16 +47,19 @@ public sealed class CrysisSoldier : BaseCombatNpc, Component.IPressable
 
 	IPressable.Tooltip? IPressable.GetTooltip( IPressable.Event e )
 	{
+		// Someone on the other side is taken by the throat, by a wearer of the suit: the suit shows the game's own grab
+		// sign under the crosshair for it (ExoSuit.Interact).
 		if ( !Friendly ) return null;
 		return Leader.IsValid()
 			? new IPressable.Tooltip( "Stop following", "person_off", null )
 			: new IPressable.Tooltip( "Follow me", "follow_the_signs", null );
 	}
 
-	bool IPressable.CanPress( IPressable.Event e ) => Friendly;
+	bool IPressable.CanPress( IPressable.Event e ) => Friendly || Suit.ExoSuit.Of( e.Source?.GameObject )?.CanGrab( this ) == true;
 
 	bool IPressable.Press( IPressable.Event e )
 	{
+		if ( !Friendly ) return Suit.ExoSuit.Of( e.Source?.GameObject )?.Grab( this ) == true;
 		ToggleFollow( e.Source.GameObject );
 		return true;
 	}

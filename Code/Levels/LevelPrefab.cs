@@ -100,6 +100,9 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 		using ( builder.Scope() )
 		{
 			var root = new GameObject( false, _level );
+			var mark = root.AddComponent<LevelMark>();
+			mark.Level = _level;
+			mark.Origin = new Vector3( origin.X, origin.Y, origin.Z );
 
 			// Somewhere to come back to after dying, at the level's own starting point.
 			var start = new GameObject( root, true, "Start" );
@@ -861,7 +864,10 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 
 			var piece = new GameObject( holder, true, part );
 			piece.AddComponent<ModelRenderer>().Model = model;
-			piece.AddComponent<ModelCollider>().Model = model;
+			// While it stands it is stood against as its own triangles, so a wall's doorway or window stays open; a single
+			// solid shape around it would fill them. It takes that solid shape when it comes loose and falls.
+			var standing = Host.LoadHollowPart( name, part );
+			piece.AddComponent<ModelCollider>().Model = standing.IsValid() && !standing.IsError ? standing : model;
 
 			// Posts and frames take more than sheets and boards.
 			float size = ( model.Bounds.Size * holder.LocalScale ).Length;

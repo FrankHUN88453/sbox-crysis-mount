@@ -68,13 +68,24 @@ public sealed partial class ExoSuit
 	sealed class Effect
 	{
 		public readonly List<Track> Tracks = new();
-		public float End => Tracks.Count == 0 ? 0f : Tracks.Max( x => x.End );
+		public float End => MathF.Max( Tracks.Count == 0 ? 0f : Tracks.Max( x => x.End ), FadePicture is null ? 0f : FadeStart + FadeLength );
 
 		/// <summary>Camera:ViewShake: how far the view is thrown (metres), how often it changes way, for how long.</summary>
 		public float ShakeShift, ShakeFrequency, ShakeLength;
 
+		/// <summary>Image:EffectCondensation: how much clearer the middle of the misted visor stays.</summary>
+		public float MistCentre = 5f;
+
 		/// <summary>HUD:InterferenceEffect: how far the HUD is thrown about, how much it is torn, and how fast that dies away.</summary>
 		public float JoltDisplacement, JoltDistortion, JoltDecay;
+
+		/// <summary>
+		/// CrysisFX:ScreenFader: a picture laid over the whole screen in a colour, which fades away from full over
+		/// <see cref="FadeLength"/> seconds once its fade in starts at <see cref="FadeStart"/>.
+		/// </summary>
+		public string FadePicture;
+		public Color FadeColor = Color.White;
+		public float FadeStart, FadeLength;
 	}
 
 	static readonly Dictionary<string, Effect> _effects = new();
@@ -186,6 +197,40 @@ public sealed partial class ExoSuit
 				}
 			}
 
+			// Ends the graph leaves loose: an "any of" node whose runs lead nowhere, and an image node nothing drives.
+			// The game's suit graphs leave the colour fringe of the cloak so; each loose end goes to the loose image
+			// node in the graph's own order, on the setting the node names as its amount.
+			var looseEnds = nodes.Keys.Where( id => Kind( id ) == "Logic:Any" && !links.Any( x => x.Out == id ) && RunsInto( id, null, 0 ).Any() ).ToList();
+			var looseImages = nodes.Keys.Where( id => Kind( id ).StartsWith( "Image:" ) && !links.Any( x => x.In == id ) ).ToList();
+			for ( int i = 0; i < Math.Min( looseEnds.Count, looseImages.Count ); i++ )
+			{
+				var image = looseImages[i];
+				var setting = nodes[image].Inputs.Keys.FirstOrDefault( x => x.EndsWith( "Amount", StringComparison.OrdinalIgnoreCase ) )
+					?? nodes[image].Inputs.Keys.FirstOrDefault( x => x != "Enabled" );
+				if ( setting is null ) continue;
+				var track = new Track { Setting = setting, Rest = Input( image, setting, 0f ) };
+				foreach ( var run in RunsInto( looseEnds[i], null, 0 ).Distinct() )
+					track.Runs.Add( (StartOf( run, 0 ), Input( run, "Time", 0f ), Input( run, "StartValue", 0f ), Input( run, "EndValue", 0f )) );
+				if ( track.Runs.Count > 0 ) tracks.Add( track );
+			}
+
+			// The flash of the game's picture over the screen. Its fade in waits on a delay that the graph gives no
+			// start of its own: it counts from when the graph starts.
+			foreach ( var id in nodes.Keys.Where( x => Kind( x ) == "CrysisFX:ScreenFader" ) )
+			{
+				var fadeIn = links.FirstOrDefault( x => x.In == id && x.PortIn == "FadeIn" );
+				if ( fadeIn.Out is null ) continue;
+				float start = StartOf( fadeIn.Out, 0 ) + ( Kind( fadeIn.Out ) == "Time:Delay" ? Input( fadeIn.Out, "delay", 0f ) : 0f );
+				var picture = nodes[id].Inputs.GetValueOrDefault( "tex_TextureName" );
+				if ( string.IsNullOrWhiteSpace( picture ) ) continue;
+				effect.FadePicture = System.IO.Path.ChangeExtension( picture, ".dds" );
+				effect.FadeStart = start;
+				effect.FadeLength = Input( id, "FadeInTime", 0.3f );
+				var colour = nodes[id].Inputs.GetValueOrDefault( "color_FadeColor", "1,1,1" ).Split( ',' );
+				float Part( int i ) => i < colour.Length && float.TryParse( colour[i], NumberStyles.Float, CultureInfo.InvariantCulture, out var v ) ? v : 1f;
+				effect.FadeColor = new Color( Part( 0 ), Part( 1 ), Part( 2 ) );
+			}
+
 			// What the graph starts besides the picture: a shake of the view, a jolt of the HUD.
 			foreach ( var id in nodes.Keys )
 			{
@@ -195,6 +240,10 @@ public sealed partial class ExoSuit
 					effect.ShakeShift = float.TryParse( shift[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var s ) ? s : 0f;
 					effect.ShakeFrequency = Input( id, "Frequency", 10f );
 					effect.ShakeLength = Input( id, "Duration", 0.5f );
+				}
+				else if ( Kind( id ) == "Image:EffectCondensation" )
+				{
+					effect.MistCentre = Input( id, "ScreenCondensation_CenterAmount", 5f );
 				}
 				else if ( Kind( id ) == "HUD:InterferenceEffect" )
 				{
@@ -238,6 +287,7 @@ public sealed partial class ExoSuit
 	ColorAdjustments _adjust;
 	ChromaticAberration _shift;
 	Sharpen _sharpen;
+	ScreenMist _mist;
 
 	/// <summary>Start the game's change of picture, readout and spoken line for a mode just taken.</summary>
 	void PlayModeChange( SuitMode mode )
@@ -271,14 +321,14 @@ public sealed partial class ExoSuit
 	/// <summary>
 	/// Lay the running change of picture on the view, setting by setting as the game's graph moves them. The
 	/// colour settings tint the whole view by how far the graph takes them; saturation and colour fringes go to the
-	/// engine's own effects of those names. The game's misted screen has no counterpart here and is left out.
+	/// engine's own effects of those names; the misted visor goes through the game's own droplet picture.
 	/// </summary>
 	void DrawModeEffects()
 	{
 		var camera = Scene.Camera;
 		if ( !camera.IsValid() ) return;
 
-		float saturation = 1f, brightness = 1f, contrast = 1f, fringe = 0f, sharpen = 0f;
+		float saturation = 1f, brightness = 1f, contrast = 1f, fringe = 0f, sharpen = 0f, mist = 0f, mistCentre = 5f;
 		bool running = false;
 
 		// The mode change and an armour hit can run at once; their settings are laid one on the other.
@@ -289,8 +339,17 @@ public sealed partial class ExoSuit
 		_hudTear = 0f;
 		foreach ( var (effect, time) in playing )
 		{
-			if ( effect.Tracks.Count == 0 || time > effect.End + 0.05f ) continue;
+			if ( ( effect.Tracks.Count == 0 && effect.FadePicture is null ) || time > effect.End + 0.05f ) continue;
 			running = true;
+
+			// The game's picture flashed over the screen, fading away.
+			if ( effect.FadePicture is not null && time >= effect.FadeStart )
+			{
+				float left = 1f - ( time - effect.FadeStart ) / MathF.Max( effect.FadeLength, 0.01f );
+				var picture = left > 0f ? GameMount.Current?.LoadTexture( effect.FadePicture, false ) : null;
+				if ( picture is not null )
+					camera.Hud.DrawTexture( picture, new Rect( 0f, 0f, Screen.Width, Screen.Height ), effect.FadeColor.WithAlpha( left ) );
+			}
 			foreach ( var track in effect.Tracks )
 			{
 				float value = track.At( time );
@@ -305,6 +364,9 @@ public sealed partial class ExoSuit
 					case "Global_User_Contrast": contrast *= value; break;
 					case "FilterChromaShift_User_Amount": fringe = MathF.Max( fringe, value ); break;
 					case "FilterSharpening_Amount": sharpen = MathF.Max( sharpen, value - 1f ); break;
+					case "ScreenCondensation_Amount":
+						if ( value > mist ) { mist = value; mistCentre = effect.MistCentre; }
+						break;
 					// The game's alien interference is not the visor's: it is left out.
 				}
 			}
@@ -371,6 +433,22 @@ public sealed partial class ExoSuit
 			_shift = null;
 		}
 
+		if ( running && mist > 0.001f )
+		{
+			if ( !_mist.IsValid() )
+			{
+				_mist = camera.GameObject.Components.Create<ScreenMist>();
+				_mist.Flags |= ComponentFlags.NotSaved | ComponentFlags.Hidden;
+			}
+			_mist.Amount = mist;
+			_mist.Centre = mistCentre;
+		}
+		else if ( _mist.IsValid() )
+		{
+			_mist.Destroy();
+			_mist = null;
+		}
+
 		// The game's readout, while it is playing one of its runs.
 		if ( _overlay is not null && _sinceOverlay < 4f )
 		{
@@ -398,6 +476,7 @@ public sealed partial class ExoSuit
 		if ( _adjust.IsValid() ) _adjust.Destroy();
 		if ( _shift.IsValid() ) _shift.Destroy();
 		if ( _sharpen.IsValid() ) _sharpen.Destroy();
+		if ( _mist.IsValid() ) _mist.Destroy();
 		_adjust = null;
 		_shift = null;
 		_sharpen = null;

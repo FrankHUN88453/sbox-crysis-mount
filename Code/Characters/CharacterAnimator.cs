@@ -12,7 +12,7 @@ namespace CrysisMount.Characters;
 /// a weapon up, and the walk sped up or slowed to match the ground it really covers.
 /// </summary>
 [Title( "Character Animator" ), Category( "Crysis Mount" ), Icon( "directions_walk" )]
-public sealed class CharacterAnimator : Component
+public sealed partial class CharacterAnimator : Component
 {
 	[Property] public SkinnedModelRenderer Renderer { get; set; }
 
@@ -33,6 +33,15 @@ public sealed class CharacterAnimator : Component
 	TimeUntil _onceEnds;
 	Vector3 _last;
 	Vector3 _velocity;
+
+	/// <summary>Always on guard: standing still is done weapon up, as the game's player stands (playerfullbody.ag).</summary>
+	public bool Alert { get; set; }
+
+	/// <summary>Crouched: standing still and walking are done low, with the game's crouch animations.</summary>
+	public bool Crouched { get; set; }
+
+	/// <summary>An animation that plays, looping, in place of everything else while set: being held up, say.</summary>
+	public string Hold { get; set; }
 
 	/// <summary>Play an animation once over whatever is going on, such as a flinch.</summary>
 	public void PlayOnce( string name, float seconds )
@@ -100,14 +109,21 @@ public sealed class CharacterAnimator : Component
 					: Has( "reload" + suffix ) ? "reload" + suffix : null;
 		}
 
+		alert |= Alert;
 		string gait = speed < StandBelow ? (alert && suffix == "" ? "aim" : "idle") : speed < RunAbove ? "walk" : "run";
 		// Something with no run of its own hurries its walk instead.
 		if ( gait == "run" && !Has( "run" + suffix ) && !Has( "run" ) ) gait = "walk";
 		string name = Has( gait + suffix ) ? gait + suffix : Has( gait ) ? gait : Has( "idle" ) ? "idle" : null;
 
+		if ( Crouched && Has( "crouch" ) )
+		{
+			gait = speed < StandBelow ? "crouch" : "crouch_walk";
+			name = Has( gait ) ? gait : "crouch";
+		}
+
 		float rate = 1f;
-		if ( gait is "walk" or "run" && name is not null )
-			rate = Math.Clamp( speed / Pace( name, gait == "walk" ? WalkPace : RunPace ), 0.5f, 2f );
+		if ( gait is "walk" or "run" or "crouch_walk" && name is not null )
+			rate = Math.Clamp( speed / Pace( name, gait == "run" ? RunPace : WalkPace ), 0.5f, 2f );
 
 		// The reload moves only the arms: the legs stand meanwhile, as the game's soldiers stand to reload.
 		if ( reload is not null && speed < RunAbove ) { name = reload; rate = 1f; }
@@ -118,11 +134,14 @@ public sealed class CharacterAnimator : Component
 			else { name = _once; rate = 1f; }
 		}
 
+		if ( Hold is not null && Has( Hold ) ) { name = Hold; rate = 1f; }
+		else if ( Hold is not null && Has( "idle_nw" ) ) { name = "idle_nw"; rate = 1f; }
+
 		if ( name is not null && name != _playing )
 		{
 			_playing = name;
 			Renderer.Sequence.Name = name;
-			Renderer.Sequence.Looping = name != _once && name is not ("reload" or "reload_pistol");
+			Renderer.Sequence.Looping = name == Hold || name != _once && name is not ("reload" or "reload_pistol");
 			Renderer.Sequence.Blending = true;
 		}
 

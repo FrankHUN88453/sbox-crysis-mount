@@ -161,6 +161,13 @@ public sealed class GameMount : BaseGameMount
 				if ( !used.Add( path ) ) continue;
 				context.Add( ResourceType.Model, path, new Characters.CharacterLoader( name ) );
 				models++;
+
+				// A first person body: what of it is seen from the eye, on its own as well.
+				if ( name.EndsWith( "_fp3p.cdf" ) )
+				{
+					string part = Characters.CharacterLoader.ModelPath( name, Characters.CharacterLoader.FirstPersonPart );
+					if ( used.Add( part ) ) context.Add( ResourceType.Model, part, new Characters.CharacterLoader( name, Characters.CharacterLoader.FirstPersonPart ) );
+				}
 			}
 			else if ( name.EndsWith( ".dds" ) || name.EndsWith( ".dds.0" ) )
 			{
@@ -508,19 +515,22 @@ public sealed class GameMount : BaseGameMount
 		}
 	}
 
-	byte[] DecodePixels( string dds, bool normalMap, out int width, out int height )
+	byte[] DecodePixels( string dds, bool normalMap, out int width, out int height, int largest = 0, Func<string, byte[]> read = null, Func<string, bool> has = null )
 	{
 		width = height = 0;
+		read ??= name => _files.TryGetValue( name, out var entry ) ? entry.Read() : null;
+		has ??= _files.ContainsKey;
+
 		byte[] header;
 		int split = 0;
-		if ( _files.TryGetValue( dds + ".0", out var first ) )
+		if ( has( dds + ".0" ) )
 		{
-			header = first.Read();
-			while ( _files.ContainsKey( $"{dds}.{split + 1}" ) ) split++;
+			header = read( dds + ".0" );
+			while ( has( $"{dds}.{split + 1}" ) ) split++;
 		}
-		else if ( _files.TryGetValue( dds, out var whole ) )
+		else if ( has( dds ) )
 		{
-			header = whole.Read();
+			header = read( dds );
 		}
 		else
 		{
@@ -530,8 +540,8 @@ public sealed class GameMount : BaseGameMount
 		var image = DdsFile.ReadHeader( header );
 		if ( image is null || image.IsCube || image.Format == DdsFile.Layout.Unknown ) return null;
 
-		int mip = image.PickMip( Math.Clamp( TextureSize, 64, 8192 ) );
-		var data = image.ReadMip( mip, split, i => _files.TryGetValue( $"{dds}.{i}", out var part ) ? part.Read() : null, out int offset );
+		int mip = image.PickMip( Math.Clamp( largest > 0 ? largest : TextureSize, 64, 8192 ) );
+		var data = image.ReadMip( mip, split, i => read( $"{dds}.{i}" ), out int offset );
 		if ( data is null ) return null;
 
 		width = image.MipWidth( mip );
@@ -799,6 +809,33 @@ public sealed class GameMount : BaseGameMount
 		return words.Contains( "rock", StringComparison.OrdinalIgnoreCase ) || words.Contains( "concrete", StringComparison.OrdinalIgnoreCase ) || words.Contains( "stone", StringComparison.OrdinalIgnoreCase ) ? "default" : null;
 	}
 
+	/// <summary>
+	/// A picture the game keeps loose in a level's folder rather than in an archive, such as the level's map seen from
+	/// above (Levels/island/island.dds, split into numbered parts). At most <paramref name="largest"/> pixels across.
+	/// </summary>
+	public byte[] ReadLevelPicture( string level, string file, int largest, out int width, out int height )
+	{
+		width = height = 0;
+		if ( _fileSystem is null ) return null;
+		string folder = $"/Game/Levels/{level}/";
+		string name = System.IO.Path.ChangeExtension( file.Replace( '\\', '/' ), ".dds" );
+		bool Has( string part ) => _fileSystem.FileExists( folder + part );
+		byte[] Read( string part )
+		{
+			if ( !Has( part ) ) return null;
+			using var stream = _fileSystem.OpenRead( folder + part, FileMode.Open );
+			using var copy = new MemoryStream();
+			stream.CopyTo( copy );
+			return copy.ToArray();
+		}
+		try { return DecodePixels( name, false, out width, out height, largest, Read, Has ); }
+		catch ( Exception e )
+		{
+			Log.Warning( $"Crysis: couldn't decode {folder}{name}: {e.Message}" );
+			return null;
+		}
+	}
+
 	/// <summary>The levels the installed game has, by folder name.</summary>
 	public IEnumerable<string> LevelNames()
 	{
@@ -858,6 +895,27 @@ public sealed class GameMount : BaseGameMount
 			try
 			{
 				return ModelLoader.Build( this, file, AssetPath( $"{file}_hollow.vmdl" ), null, true );
+			}
+			catch ( Exception e )
+			{
+				Log.Warning( $"Crysis: couldn't build {key}: {e.Message}" );
+				return null;
+			}
+		} );
+	}
+
+	/// <summary>
+	/// One named part of a model file with its own triangles to stand against rather than one solid shape: a wall with a
+	/// doorway keeps the doorway open. Only for a part that stands still.
+	/// </summary>
+	public Model LoadHollowPart( string file, string part )
+	{
+		file = PakFile.Normalize( file );
+		return _partModels.GetOrAdd( $"{file}#{part}#hollow", key =>
+		{
+			try
+			{
+				return ModelLoader.Build( this, file, AssetPath( $"{file}_{part.TrimStart( (char)36 )}_hollow.vmdl" ), x => x == part, true );
 			}
 			catch ( Exception e )
 			{
@@ -1254,6 +1312,16 @@ public sealed class GameMount : BaseGameMount
 		} );
 	}
 
+	/// <summary>
+	/// The material a worn part is dressed in: the one its character definition names, or, where the game ships no
+	/// such file, the part's own, as the game falls back to it (so what the own one marks as never drawn stays unseen).
+	/// </summary>
+	public string WornMaterial( string modelFile, string named, string own )
+	{
+		if ( string.IsNullOrEmpty( named ) ) return own;
+		return FindMaterialFile( modelFile, named ) is not null || string.IsNullOrEmpty( own ) ? named : own;
+	}
+
 	string FindMaterialFile( string modelFile, string materialName )
 	{
 		modelFile = PakFile.Normalize( modelFile );
@@ -1389,6 +1457,272 @@ public sealed class GameMount : BaseGameMount
 		}
 	}
 
+	/// <summary>
+	/// A beam of light made of a mesh, drawn as the game's TemplBeamProc shader draws it: stretched to its length and
+	/// radii, coloured from its start to its end colour, brightest seen side on, added to what lies behind it.
+	/// </summary>
+	Material CreateBeam( XmlNode node, string key )
+	{
+		var says = node.Child( "PublicParams" );
+		var picture = MapOf( node, "Diffuse", false );
+		// The game squares its colours from the files (they are kept as seen, the beam's light is worked out in linear terms).
+		Vector3 Squared( Color c ) => new( c.r * c.r, c.g * c.g, c.b * c.b );
+		lock ( _createLock )
+		{
+			var beam = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/beam.shader" );
+			beam.SetFeature( "Glow", 1 );
+			beam.Set( "Glow", true );
+			beam.Set( "Color", picture ?? Texture.White );
+			beam.Set( "MaterialColor", Squared( ParseColor( node.Get( "Diffuse", "1,1,1" ) ) ) );
+			beam.Set( "StartColor", Squared( ParseColor( says?.Get( "StartColor" ) ?? "1,1,1" ) ) );
+			beam.Set( "EndColor", Squared( ParseColor( says?.Get( "EndColor" ) ?? "1,1,1" ) ) );
+			beam.Set( "FinalMultiplier", says?.GetFloat( "FinalMultiplier", 1f ) ?? 1f );
+			beam.Set( "ViewDependency", says?.GetFloat( "viewDependencyFactor", 2f ) ?? 2f );
+			beam.Set( "SoftIntersection", says?.GetFloat( "SoftIntersectionFactor", 1f ) ?? 1f );
+			beam.Set( "BeamLength", says?.GetFloat( "BeamLength", 10f ) ?? 10f );
+			beam.Set( "OrigLength", says?.GetFloat( "OrigLength", 10f ) ?? 10f );
+			beam.Set( "OrigWidth", says?.GetFloat( "OrigWidth", 1f ) ?? 1f );
+			beam.Set( "StartRadius", says?.GetFloat( "StartRadius", 1f ) ?? 1f );
+			beam.Set( "EndRadius", says?.GetFloat( "EndRadius", 2f ) ?? 2f );
+			beam.Set( "UnitScale", Scale );
+			// A muzzle flash is a beam the game does not reshape (its shader's MUZZLEFLASH option).
+			beam.Set( "Shaped", key.Contains( "muzzle", StringComparison.OrdinalIgnoreCase ) ? 0f : 1f );
+			return beam;
+		}
+	}
+
+	/// <summary>
+	/// Glass as the game's Glass shader draws it: the scene behind bent by its relief and tinted by its colour, its own
+	/// colour lit, the environment mirrored by its Fresnel term, all with the material's own values.
+	/// </summary>
+	Material CreateGlass( XmlNode node, string key )
+	{
+		var says = node.Child( "PublicParams" );
+		var picture = MapOf( node, "Diffuse", false );
+		var relief = MapOf( node, "Bumpmap", true );
+		var gloss = MapOf( node, "Specular", false );
+		XmlNode laid = null;
+		foreach ( var texture in node.Child( "Textures" )?.ChildrenNamed( "Texture" ) ?? Enumerable.Empty<XmlNode>() )
+			if ( texture.Get( "Map", "" ).Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) laid = texture.Child( "TexMod" );
+		string asks = node.Get( "StringGenMask", "" );
+		bool mirrors = asks.Contains( "%ENVIRONMENT_MAP", StringComparison.OrdinalIgnoreCase ) || MapOf( node, "Environment", false ) is not null
+			|| ( node.Child( "Textures" )?.ChildrenNamed( "Texture" ).Any( t => t.Get( "Map", "" ).Equals( "Environment", StringComparison.OrdinalIgnoreCase ) ) ?? false );
+		Vector3 Linear( Color c ) => new( c.r, c.g, c.b );
+		lock ( _createLock )
+		{
+			_flatNormal ??= Solid( AssetPath( "materials/flat_normal" ), 128, 128, 255 );
+			var glass = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/glass.shader" );
+			glass.SetFeature( "Clear", 1 );
+			glass.Set( "Clear", true );
+			glass.Set( "Color", picture ?? Texture.White );
+			glass.Set( "Normal", relief ?? _flatNormal );
+			glass.Set( "Gloss", gloss ?? Texture.White );
+			if ( laid is not null )
+			{
+				float across = laid.GetFloat( "TileU", 1f ), down = laid.GetFloat( "TileV", 1f );
+				glass.Set( "Repeats", new Vector2( MathF.Abs( across ) < 0.001f ? 1f : across, MathF.Abs( down ) < 0.001f ? 1f : down ) );
+			}
+			glass.Set( "MaterialColor", Linear( ParseColor( node.Get( "Diffuse", "1,1,1" ) ) ) );
+			glass.Set( "SpecularColor", Linear( ParseColor( node.Get( "Specular", "1,1,1" ) ) ) );
+			glass.Set( "FilterColor", Linear( ParseColor( says?.Get( "FilterColor" ) ?? "1,1,1" ) ) );
+			glass.Set( "Opacity", Math.Clamp( node.GetFloat( "Opacity", 1f ), 0f, 1f ) );
+			// The game's shininess is a specular power up to 255: the higher, the smoother.
+			glass.Set( "Smoothness", Math.Clamp( MathF.Log( MathF.Max( node.GetFloat( "Shininess", 64f ), 1f ) ) / MathF.Log( 255f ), 0f, 1f ) );
+			glass.Set( "TintAmount", Math.Clamp( says?.GetFloat( "TintAmount", 1f ) ?? 1f, 0f, 1f ) );
+			glass.Set( "RefrBumpScale", says?.GetFloat( "RefrBumpScale", 0.1f ) ?? 0.1f );
+			glass.Set( "RefrDepthScale", says?.GetFloat( "RefrDepthScale", 0f ) ?? 0f );
+			glass.Set( "FresnelBias", says?.GetFloat( "FresnelBias", 1f ) ?? 1f );
+			glass.Set( "FresnelScale", says?.GetFloat( "FresnelScale", 1f ) ?? 1f );
+			glass.Set( "FresnelPower", says?.GetFloat( "FresnelPower", 4f ) ?? 4f );
+			glass.Set( "BackLightScale", says?.GetFloat( "BackLightScale", 1f ) ?? 1f );
+			glass.Set( "Mirrors", mirrors ? 1f : 0f );
+			glass.Set( "UnitScale", Scale );
+			return glass;
+		}
+	}
+
+	/// <summary>
+	/// Ice as the game's Ice shader draws it: lit, glowing inside in its scatter colour, with its air bubbles, layer picture
+	/// and mirrored environment where its options (the bits of its GenMask, as the game's Ice.ext names them) ask for them.
+	/// </summary>
+	Material CreateIce( XmlNode node, string key )
+	{
+		var says = node.Child( "PublicParams" );
+		var picture = MapOf( node, "Diffuse", false );
+		var relief = MapOf( node, "Bumpmap", true );
+		var gloss = MapOf( node, "Specular", false );
+		var bubbles = MapOf( node, "Decal", false );
+		var layers = MapOf( node, "Opacity", false );
+		XmlNode laid = null;
+		foreach ( var texture in node.Child( "Textures" )?.ChildrenNamed( "Texture" ) ?? Enumerable.Empty<XmlNode>() )
+			if ( texture.Get( "Map", "" ).Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) laid = texture.Child( "TexMod" );
+		// The options by name where the material names them; its older files give only a GenMask in bits of the original
+		// game's, which the installed Ice.ext no longer numbers alike, so there the pictures it is given stand for them.
+		string asks = node.Get( "StringGenMask", "" );
+		bool hasEnvironment = node.Child( "Textures" )?.ChildrenNamed( "Texture" ).Any( t => t.Get( "Map", "" ).Equals( "Environment", StringComparison.OrdinalIgnoreCase ) ) ?? false;
+		bool Asks( string option, bool given ) => asks.Length > 0 ? asks.Contains( option, StringComparison.OrdinalIgnoreCase ) : given;
+		float Say( string name, float fallback ) => says?.GetFloat( name, fallback ) ?? fallback;
+		Vector3 Linear( Color c ) => new( c.r, c.g, c.b );
+		lock ( _createLock )
+		{
+			_flatNormal ??= Solid( AssetPath( "materials/flat_normal" ), 128, 128, 255 );
+			var ice = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/ice.shader" );
+			ice.Set( "Color", picture ?? Texture.White );
+			ice.Set( "Normal", relief ?? _flatNormal );
+			ice.Set( "Gloss", gloss ?? Texture.White );
+			ice.Set( "Bubbles", bubbles ?? Texture.Black );
+			ice.Set( "Layers", layers ?? Texture.Black );
+			if ( laid is not null )
+			{
+				float across = laid.GetFloat( "TileU", 1f ), down = laid.GetFloat( "TileV", 1f );
+				ice.Set( "Repeats", new Vector2( MathF.Abs( across ) < 0.001f ? 1f : across, MathF.Abs( down ) < 0.001f ? 1f : down ) );
+			}
+			ice.Set( "MaterialColor", Linear( ParseColor( node.Get( "Diffuse", "1,1,1" ) ) ) );
+			ice.Set( "SpecularColor", Linear( ParseColor( node.Get( "Specular", "1,1,1" ) ) ) );
+			ice.Set( "ScatterColor", Linear( ParseColor( says?.Get( "scatterShadowColor" ) ?? "0.14,0.827,0.89" ) ) );
+			ice.Set( "Smoothness", Math.Clamp( MathF.Log( MathF.Max( node.GetFloat( "Shininess", 10f ), 1f ) ) / MathF.Log( 255f ), 0f, 1f ) );
+			ice.Set( "ReflectAmount", Say( "fReflectAmount", 1f ) );
+			ice.Set( "HasBubbles", Asks( "%PARALLAX_AIR_BUBBLES", bubbles is not null ) && bubbles is not null ? 1f : 0f );
+			ice.Set( "HasLayers", Asks( "%LAYERSALPHABLEND", layers is not null ) && layers is not null ? 1f : 0f );
+			ice.Set( "Mirrors", Asks( "%ENVCMSPEC", hasEnvironment ) ? 1f : 0f );
+			ice.Set( "AirBubblesOffsetScale", Say( "AirBubblesOffsetScale", 0f ) );
+			ice.Set( "AirBubblesVisibility", Say( "AirBubblesVisibility", 0f ) );
+			ice.Set( "AirBubblesTilesScale", Say( "AirBubblesTilesScale", 1f ) );
+			ice.Set( "AirBubblesShift", Say( "AirBubblesShift", 0.1f ) );
+			return ice;
+		}
+	}
+
+	/// <summary>
+	/// A hologram as the game's Hologram shader draws it: light added at its rim in its edge colour, broken up by the
+	/// engine's interference picture, with the material's own values.
+	/// </summary>
+	Material CreateHologram( XmlNode node, string key )
+	{
+		var says = node.Child( "PublicParams" );
+		var picture = MapOf( node, "Diffuse", false );
+		var relief = MapOf( node, "Bumpmap", true );
+		var decal = MapOf( node, "Decal", false );
+		var gradient = MapOf( node, "Custom", false );
+		var interference = LoadTexture( "shaders/engineassets/textures/interference.dds", false );
+		if ( interference is null ) return null;
+		XmlNode laid = null;
+		foreach ( var texture in node.Child( "Textures" )?.ChildrenNamed( "Texture" ) ?? Enumerable.Empty<XmlNode>() )
+			if ( texture.Get( "Map", "" ).Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) laid = texture.Child( "TexMod" );
+		float Say( string name, float fallback ) => says?.GetFloat( name, fallback ) ?? fallback;
+		var edge = ParseColor( says?.Get( "EdgeColor" ) ?? "1,1,1" );
+		lock ( _createLock )
+		{
+			_flatNormal ??= Solid( AssetPath( "materials/flat_normal" ), 128, 128, 255 );
+			var hologram = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/hologram.shader" );
+			hologram.SetFeature( "Glow", 1 );
+			hologram.Set( "Glow", true );
+			hologram.Set( "Color", picture ?? Texture.White );
+			hologram.Set( "Normal", relief ?? _flatNormal );
+			hologram.Set( "Decal", decal ?? Texture.White );
+			hologram.Set( "Gradient", gradient ?? Texture.White );
+			hologram.Set( "Interference", interference );
+			if ( laid is not null )
+			{
+				float across = laid.GetFloat( "TileU", 1f ), down = laid.GetFloat( "TileV", 1f );
+				hologram.Set( "Repeats", new Vector2( MathF.Abs( across ) < 0.001f ? 1f : across, MathF.Abs( down ) < 0.001f ? 1f : down ) );
+			}
+			hologram.Set( "EdgeColor", new Vector3( edge.r, edge.g, edge.b ) );
+			hologram.Set( "GlowAmount", node.GetFloat( "GlowAmount", 1f ) );
+			hologram.Set( "FresnelBias", Say( "FresnelBias", 0f ) );
+			hologram.Set( "FresnelPower", Say( "FresnelPower", 5f ) );
+			hologram.Set( "InterferenceSpeedScale", Say( "InterferenceSpeedScale", 1f ) );
+			hologram.Set( "InterferenceContrast", Say( "InterferenceContrast", 1f ) );
+			hologram.Set( "InterferenceSizeScale", Say( "InterferenceSizeScale", 0.9f ) );
+			return hologram;
+		}
+	}
+
+	/// <summary>
+	/// A screen whose picture is a Flash movie (.gfx or .swf): the largest of the pictures the movie carries with it
+	/// stands for it, as a still. Null when it carries none.
+	/// </summary>
+	Texture MoviePicture( XmlNode node )
+	{
+		string movie = null;
+		foreach ( var texture in node.Child( "Textures" )?.ChildrenNamed( "Texture" ) ?? Enumerable.Empty<XmlNode>() )
+			if ( texture.Get( "Map", "" ).Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) movie = texture.Get( "File", "" );
+		if ( string.IsNullOrEmpty( movie ) ) return null;
+		string name = PakFile.Normalize( movie );
+		if ( !name.EndsWith( ".gfx", StringComparison.Ordinal ) && !name.EndsWith( ".swf", StringComparison.Ordinal ) ) return null;
+		string stem = name[..^4] + "_i";
+
+		string best = null;
+		long most = 0;
+		foreach ( var file in _files.Keys )
+		{
+			if ( !file.StartsWith( stem, StringComparison.Ordinal ) ) continue;
+			string picture = file.EndsWith( ".dds.0", StringComparison.Ordinal ) ? file[..^2] : file.EndsWith( ".dds", StringComparison.Ordinal ) ? file : null;
+			if ( picture is null ) continue;
+			var head = ReadFile( file );
+			if ( head is null || head.Length < 20 ) continue;
+			long size = (long)BitConverter.ToUInt32( head, 12 ) * BitConverter.ToUInt32( head, 16 );
+			if ( size > most ) { most = size; best = picture; }
+		}
+		return best is null ? null : LoadTexture( best, false );
+	}
+
+	/// <summary>
+	/// A screen as the game's Monitor shader draws it: its picture glowing, wobbled, its colours pulled apart, interlaced and
+	/// grainy as the material's values say, with the engine's own noise and grain pictures.
+	/// </summary>
+	Material CreateMonitor( XmlNode node, string key )
+	{
+		var says = node.Child( "PublicParams" );
+		var picture = MapOf( node, "Diffuse", false ) ?? MoviePicture( node );
+		var mask = MapOf( node, "Decal", false );
+		var gloss = MapOf( node, "Specular", false );
+		XmlNode laid = null;
+		foreach ( var texture in node.Child( "Textures" )?.ChildrenNamed( "Texture" ) ?? Enumerable.Empty<XmlNode>() )
+			if ( texture.Get( "Map", "" ).Equals( "Diffuse", StringComparison.OrdinalIgnoreCase ) ) laid = texture.Child( "TexMod" );
+		int flags = node.GetInt( "MtlFlags", 0 );
+		float opacity = Math.Clamp( node.GetFloat( "Opacity", 1f ), 0f, 1f );
+		// The material's flags say it adds its light; a material less than whole is blended; else it covers what is behind.
+		int blending = ( flags & 0x4 ) != 0 ? 2 : opacity < 0.995f ? 1 : 0;
+		float Say( string name, float fallback ) => says?.GetFloat( name, fallback ) ?? fallback;
+		Vector3 Linear( Color c ) => new( c.r, c.g, c.b );
+		lock ( _createLock )
+		{
+			var screen = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/monitor.shader" );
+			screen.SetFeature( "Blending", blending );
+			screen.Set( "Blending", blending );
+			screen.Set( "Color", picture ?? Texture.White );
+			screen.Set( "Mask", mask ?? Texture.White );
+			screen.Set( "Gloss", gloss ?? Texture.White );
+			screen.Set( "Deform", LoadTexture( "shaders/engineassets/textures/perlinnoisenormal.dds", false ) ?? Texture.Black );
+			screen.Set( "Grain", LoadTexture( "shaders/engineassets/screenspace/grain_bayer_mul.dds", false ) ?? Texture.Black );
+			if ( laid is not null )
+			{
+				float across = laid.GetFloat( "TileU", 1f ), down = laid.GetFloat( "TileV", 1f );
+				screen.Set( "Repeats", new Vector2( MathF.Abs( across ) < 0.001f ? 1f : across, MathF.Abs( down ) < 0.001f ? 1f : down ) );
+			}
+			screen.Set( "MaterialColor", Linear( ParseColor( node.Get( "Diffuse", "1,1,1" ) ) ) );
+			screen.Set( "SpecularColor", Linear( ParseColor( node.Get( "Specular", "0,0,0" ) ) ) );
+			screen.Set( "GlowAmount", node.GetFloat( "GlowAmount", 1f ) );
+			screen.Set( "Opacity", opacity );
+			screen.Set( "Smoothness", Math.Clamp( MathF.Log( MathF.Max( node.GetFloat( "Shininess", 10f ), 1f ) ) / MathF.Log( 255f ), 0f, 1f ) );
+			screen.Set( "DeformAmount", Say( "DeformAmount", 0f ) );
+			screen.Set( "DeformTilling", new Vector2( Say( "DeformTillingX", 1f ), Say( "DeformTillingY", 1f ) ) );
+			screen.Set( "DeformFreq", Say( "DeformFreq", 0f ) );
+			screen.Set( "InterlacingAmount", Say( "InterlacingAmount", 0f ) );
+			screen.Set( "InterlacingTilling", Say( "InterlacingTilling", 0.25f ) );
+			screen.Set( "VSyncFreq", Say( "VSyncFreq", 0f ) );
+			screen.Set( "ChromaShift", Say( "ChromaShift", 0f ) );
+			screen.Set( "GrainAmount", Say( "GrainAmount", 0f ) );
+			screen.Set( "GrainTilling", Say( "GrainTilling", 0f ) );
+			screen.Set( "GrainSaturation", Say( "GrainSaturation", 1f ) );
+			screen.Set( "FresnelScale", Say( "FresnelScale", 1f ) );
+			screen.Set( "FresnelPower", Say( "FresnelPower", 4f ) );
+			screen.Set( "FresnelBias", Say( "FresnelBias", 1f ) );
+			return screen;
+		}
+	}
+
 	Material CreateMaterial( XmlNode node, string key )
 	{
 		string shader = node.Get( "Shader", "Illum" );
@@ -1399,6 +1733,14 @@ public sealed class GameMount : BaseGameMount
 		// here by the mount's own, with the pictures and values the game's material gives.
 		if ( shader.Equals( "Scopes", StringComparison.OrdinalIgnoreCase ) ) return CreateSightGlass( node, key );
 		if ( shader.Equals( "Specialeffects", StringComparison.OrdinalIgnoreCase ) ) return CreateLens( node, key );
+		// Parts flagged as never drawn or as stand-ins for collision are left out whatever shader they name.
+		int drawFlags = node.GetInt( "MtlFlags", 0 );
+		if ( ( drawFlags & 0x400 ) != 0 || ( drawFlags & 0x2000 ) != 0 ) return null;
+		if ( shader.Equals( "TemplBeamProc", StringComparison.OrdinalIgnoreCase ) ) return CreateBeam( node, key );
+		if ( shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase ) && CreateGlass( node, key ) is { } clear ) return clear;
+		if ( shader.Equals( "Monitor", StringComparison.OrdinalIgnoreCase ) && CreateMonitor( node, key ) is { } monitor ) return monitor;
+		if ( shader.Equals( "Hologram", StringComparison.OrdinalIgnoreCase ) && CreateHologram( node, key ) is { } hologram ) return hologram;
+		if ( shader.Equals( "Ice", StringComparison.OrdinalIgnoreCase ) && CreateIce( node, key ) is { } frozen ) return frozen;
 
 		// Light beams are planes the game lights up with a shader of its own; drawn plainly they are white slabs.
 		string materialName = node.Get( "Name", "" );
@@ -1531,9 +1873,13 @@ public sealed class GameMount : BaseGameMount
 		bool sparks = says is not null && says.Attributes.ContainsKey( "SparksColor" );
 		// The thin layer laid over an eye (lashes and the wet line of the lid) stays on the engine's shader.
 		bool overlaidEye = eye && asks.Contains( "%EYE_OVERLAY", StringComparison.OrdinalIgnoreCase );
+		// The game's flag for a material that adds its light to what lies behind it (glows, holograms' edges, flashes).
+		// Outside the effects the engine heeds it only for a material that is also less than whole: a solid one with
+		// the flag (the suit's arms, snowy ground on rocks) is drawn as any other.
+		bool addsLight = ( flags & 0x4 ) != 0 && ( opacity < 0.995f || key.StartsWith( "objects/effects", StringComparison.OrdinalIgnoreCase ) );
 		bool shaded = UseOwnShader && ( eye || sparks || asksShade || asksDepth || glowByFourth || smoothByFourth || fineBumps || streaks || edged || ofSkin || ofCloth ) && !plant && !water && !cloud && !lightish
 			&& !shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase )
-			&& !screen && !ice && !overlaidEye && !window
+			&& !screen && !ice && !overlaidEye && !window && !addsLight
 			&& ( OwnShaderEverywhere || key.StartsWith( "objects/library", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "objects/natural", StringComparison.OrdinalIgnoreCase ) || key.StartsWith( "materials/", StringComparison.OrdinalIgnoreCase ) );
 
 		lock ( _createLock )
@@ -1546,8 +1892,16 @@ public sealed class GameMount : BaseGameMount
 			bool soft = shader.Equals( "Cloth", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Humanskin", StringComparison.OrdinalIgnoreCase ) || shader.Equals( "Hair", StringComparison.OrdinalIgnoreCase );
 
 			if ( glass ) material.SetFeature( "F_TRANSLUCENT", 1 );
-			else if ( alphaTest > 0f ) material.SetFeature( "F_ALPHA_TEST", 1 );
-			else if ( opacity < 0.995f || overlay || cutout ) material.SetFeature( "F_TRANSLUCENT", 1 );
+			// The layer over an eye is blended on by its picture (lashes and the wet line of the lid, empty elsewhere): cut
+			// at the game's tiny threshold instead, its dark colour would cover the whole eye.
+			else if ( alphaTest > 0f && !overlaidEye ) material.SetFeature( "F_ALPHA_TEST", 1 );
+			else if ( opacity < 0.995f || overlay || cutout || overlaidEye ) material.SetFeature( "F_TRANSLUCENT", 1 );
+			bool adds = addsLight && !plant && !glass;
+			if ( adds )
+			{
+				material.SetFeature( "F_TRANSLUCENT", 1 );
+				material.SetFeature( "F_ADDITIVE_BLEND", 1 );
+			}
 
 			material.Set( "Color", color ?? Texture.White );
 			SetSurfaceDefaults( material, normal );
@@ -1931,13 +2285,14 @@ public sealed class GameMount : BaseGameMount
 			if ( color is null ) Put( material, "ColorTint", tint );
 			else if ( tint.r < 0.98f || tint.g < 0.98f || tint.b < 0.98f )
 				Put( material, "ColorTint", new Color( Math.Clamp( tint.r, 0.5f, 1f ), Math.Clamp( tint.g, 0.5f, 1f ), Math.Clamp( tint.b, 0.5f, 1f ) ) );
-			if ( alphaTest > 0f ) Put( material, "AlphaTestReference", alphaTest );
+			if ( alphaTest > 0f && !overlaidEye ) Put( material, "AlphaTestReference", alphaTest );
 
 			// Leaves are single sheets seen from both sides, and so is anything the game marks as two sided:
 			// drawn from the front only, a crown seen from below is half missing.
 			bool sheet = ( flags & 0x2 ) != 0 || node.Get( "StringGenMask", "" ).Contains( "%LEAVES", StringComparison.OrdinalIgnoreCase );
 			if ( sheet ) material.SetFeature( "F_RENDER_BACKFACES", 1 );
-			if ( opacity < 0.995f ) Put( material, "OpacityScale", MathF.Max( opacity, 0.9f ) );
+			if ( adds ) Put( material, "OpacityScale", Math.Clamp( opacity, 0f, 1f ) );
+			else if ( opacity < 0.995f ) Put( material, "OpacityScale", MathF.Max( opacity, 0.9f ) );
 			return material;
 		}
 	}

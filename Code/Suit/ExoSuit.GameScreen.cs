@@ -65,7 +65,8 @@ public sealed partial class ExoSuit
 		int inClip = armed ? ( weapon.UsesClips ? weapon.Clip1 : weapon.Ammo1 ) : -1;
 		int inReserve = armed && weapon.UsesClips ? weapon.Ammo1 : -1;
 
-		int shows = HashCode.Combine( health, energy, (int)Mode, inClip, inReserve );
+		var (grenadeAmmo, grenadeCount) = GrenadeInHand;
+		int shows = HashCode.Combine( health, energy, (int)Mode, inClip, inReserve, grenadeAmmo, grenadeCount );
 		if ( shows != _screenShows )
 		{
 			_screenShows = shows;
@@ -86,7 +87,9 @@ public sealed partial class ExoSuit
 			Write( root, "SecMagAmmo", inReserve >= 0 && !endless ? inReserve.ToString() : "" );
 			// The game has one such sign beside the rounds loaded and one beside the reserve; the reserve is the endless one here.
 			foreach ( var sign in root.FindAll( "SecondaryInfinityIcon" ) ) sign.Hidden = !endless;
-			Write( root, "GrenadeAmmo", "" );
+			// The off hand's grenade: its kind by the game's own icon for it, and how many are left.
+			root.Find( "GrenadeMode" )?.Clip?.GotoLabel( grenadeCount > 0 ? grenadeAmmo : "empty", false );
+			Write( root, "GrenadeAmmo", grenadeCount > 0 ? grenadeCount.ToString() : "" );
 			Write( root, "SecAmmo", "" );
 			Write( root, "NumberText", "" );
 			screen.Touch();
@@ -97,6 +100,9 @@ public sealed partial class ExoSuit
 		var stage = new Rect( 800f, 560f, 250f, 180f );
 		var onScreen = new Rect( Screen.Width - ( stage.Width + 6f ) * scale + _hudJolt.x, stage.Top * scale + _hudJolt.y, stage.Width * scale, stage.Height * scale );
 		screen.Draw( camera.Hud, stage, onScreen, 1f - _hudTear * 0.6f );
+		DrawRadar( camera );
+		DrawGrenadeAlert( camera );
+		DrawInteractIcon( camera );
 		return true;
 	}
 

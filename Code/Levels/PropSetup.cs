@@ -29,6 +29,9 @@ public static class PropSetup
 			float mass = info.Mass > 0f ? info.Mass : placedMass > 0f ? placedMass : info.Density > 0f ? info.Density * volume * 0.33f : 0f;
 			if ( mass > 0f ) rigid.MassOverride = Math.Clamp( mass, 0.5f, 5000f );
 			go.AddComponent<Items.Loose>();
+
+			// What the game marks as pickable the suit's off hand takes up and throws.
+			if ( info.Pickable ) go.AddComponent<Items.Pickable>();
 		}
 
 		if ( info.MaxLeaks > 0 )

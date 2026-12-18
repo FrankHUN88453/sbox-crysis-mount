@@ -38,8 +38,12 @@ public sealed class PropPrefab : ResourceLoader<GameMount>
 		int count = 0;
 		foreach ( var kind in root.Descendants( "EntityPrototype" ) )
 		{
-			if ( !Behaving.Contains( kind.Get( "Class", "" ) ) || kind.Child( "Properties" ) is not { } described ) continue;
+			if ( kind.Child( "Properties" ) is not { } described ) continue;
 			var info = PropInfo.Read( described );
+			// Plain objects come too when the game lets them be taken up in hand: they are meant to be thrown about.
+			bool plainInHand = kind.Get( "Class", "" ).Equals( "BasicEntity", StringComparison.OrdinalIgnoreCase ) && info.Pickable;
+			if ( !Behaving.Contains( kind.Get( "Class", "" ) ) && !plainInHand ) continue;
+			if ( plainInHand ) info.RigidBody = true;
 			if ( info.Model.Length == 0 || !mount.FileExists( info.Model ) ) continue;
 			if ( !info.Model.EndsWith( ".cgf", StringComparison.OrdinalIgnoreCase ) && !info.Model.EndsWith( ".cga", StringComparison.OrdinalIgnoreCase ) ) continue;
 			// Kinds that differ only in name share one model; the first stands for them.

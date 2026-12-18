@@ -14,6 +14,24 @@ public static class CloakLook
 	readonly record struct Kept( Material Override, ModelRenderer.ShadowRenderType Shadows, bool Copy );
 
 	static readonly Dictionary<ModelRenderer, Kept> _kept = new();
+	static readonly HashSet<ModelRenderer> _left = new();
+
+	/// <summary>Leave a model as it is when the cloak goes on: one that is out of sight already.</summary>
+	public static void Leave( ModelRenderer renderer )
+	{
+		if ( _kept.Remove( renderer, out var kept ) )
+		{
+			renderer.MaterialOverride = kept.Override;
+			renderer.RenderType = kept.Shadows;
+		}
+		_left.Add( renderer );
+	}
+
+	/// <summary>Cloak a model left alone by <see cref="Leave"/> again, as any other.</summary>
+	public static void Heed( ModelRenderer renderer ) => _left.Remove( renderer );
+
+	/// <summary>Whether the cloak is on a model now.</summary>
+	public static bool IsCloaked( ModelRenderer renderer ) => _kept.ContainsKey( renderer );
 
 	/// <summary>Cloak or uncloak every model under <paramref name="root"/>. Cheap to call again with the same answer.</summary>
 	public static void Set( GameObject root, bool cloaked )
@@ -24,6 +42,7 @@ public static class CloakLook
 
 		foreach ( var renderer in root.Components.GetAll<ModelRenderer>( FindMode.EverythingInSelfAndDescendants ) )
 		{
+			if ( _left.Contains( renderer ) ) continue;
 			if ( cloaked )
 			{
 				// The cloak draws what lies behind: the scene has to keep a copy of the frame for it. The scene

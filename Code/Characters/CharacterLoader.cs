@@ -19,11 +19,27 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 	public const string HoldBone = "hold_R";
 
 	readonly string _file;
+	readonly string _only;
 
-	public CharacterLoader( string file ) => _file = file;
+	/// <param name="file">The character definition.</param>
+	/// <param name="only">One of its attachments, by name, to put on it alone; null for all of them.</param>
+	public CharacterLoader( string file, string only = null )
+	{
+		_file = file;
+		_only = only;
+	}
 
 	/// <summary>The mount relative path a character definition is listed at.</summary>
 	public static string ModelPath( string cdf ) => PakFile.Normalize( cdf ) + ".vmdl";
+
+	/// <summary>The mount relative path of a character with one of its attachments only on it.</summary>
+	public static string ModelPath( string cdf, string only ) => PakFile.Normalize( cdf ) + "." + only + ".vmdl";
+
+	/// <summary>
+	/// The attachment a first person body (the game's *_fp3p.cdf) shows from the eye: scripts/entities/actor/
+	/// player.lua, in UpdateDraw, hides all of them in first person and shows the lower body again.
+	/// </summary>
+	public const string FirstPersonPart = "lower_body";
 
 	/// <summary>
 	/// How fast the character moves through the world while an animation plays as made, in scene units a second,
@@ -49,6 +65,21 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 		("reload", "combat/combat_reloadfullchamberub_rifle_01", false),
 		("reload_pistol", "combat/combat_reloadfullchamberub_pistol_01", false),
 		("reload_shotgun", "combat/combat_reloadloopub_shotgun_01", true),
+		// Held up by the throat by the suit's off hand.
+		("grabbed", "special/grabbed_struggle_nw_01", true),
+		// Crouched, as the player is when ducking.
+		("crouch", "crouch/crouch_idle_rifle_01", true),
+		("crouch_walk", "crouch/crouch_walk_rifle_forward_slow_01", true),
+	};
+
+	/// <summary>
+	/// The upper body bent to aim up, down and to the sides, as the game lays it over the rest by where one looks
+	/// (skeleton_male.chrparams, AimIK_Definition): fifteen poses, five across and three down, each its own file.
+	/// </summary>
+	static readonly (string Name, string File)[] HumanAimPoses =
+	{
+		("aimposes", "combat/combat_idleaimposes_rifle_01"),
+		("crouch_aimposes", "crouch/crouch_idleaimposes_rifle_01"),
 	};
 
 	/// <summary>
@@ -179,7 +210,7 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 
 			foreach ( var subset in part.Subsets )
 			{
-				var material = Host.LoadMaterial( modelFile, materialName ?? cgf.MaterialName, subset.MaterialId );
+				var material = Host.LoadMaterial( modelFile, Host.WornMaterial( modelFile, materialName, cgf.MaterialName ), subset.MaterialId );
 				if ( material is null ) continue;
 				var batch = BatchFor( material );
 				var remap = new Dictionary<int, int>();
@@ -239,7 +270,7 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 		AddSkinned( body, bodyMap, definition.Model, definition.Material );
 
 		// Parts that bend with the body: heads, hands, uniforms.
-		foreach ( var attachment in definition.Attachments.Where( x => x.Skin ) )
+		foreach ( var attachment in definition.Attachments.Where( x => x.Skin && ( _only is null || x.Name == _only ) ) )
 		{
 			var data = Host.ReadFile( attachment.Binding );
 			if ( data is null ) continue;
@@ -255,7 +286,7 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 		}
 
 		// Stiff things: on a bone, or held at the nearest point of the skin.
-		foreach ( var attachment in definition.Attachments.Where( x => !x.Skin ) )
+		foreach ( var attachment in definition.Attachments.Where( x => !x.Skin && ( _only is null || x.Name == _only ) ) )
 		{
 			var data = Host.ReadFile( attachment.Binding );
 			if ( data is null ) continue;
@@ -287,7 +318,7 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 
 				foreach ( var subset in part.Subsets )
 				{
-					var material = Host.LoadMaterial( attachment.Binding, attachment.Material ?? cgf.MaterialName, subset.MaterialId );
+					var material = Host.LoadMaterial( attachment.Binding, Host.WornMaterial( attachment.Binding, attachment.Material, cgf.MaterialName ), subset.MaterialId );
 					if ( material is null ) continue;
 					var batch = BatchFor( material );
 					var remap = new Dictionary<int, int>();
@@ -390,6 +421,22 @@ public sealed class CharacterLoader : ResourceLoader<GameMount>
 			if ( database is null ) return found;
 			foreach ( var (name, file, loop) in HumanAnimations )
 				if ( database.Animations.TryGetValue( $"animations/human/male/{file}.caf", out var animation ) ) found.Add( (name, database, animation, loop) );
+
+			foreach ( var (name, file) in HumanAimPoses )
+			{
+				string path = $"animations/human/male/{file}.caf";
+				var data = Host.ReadFile( path );
+				if ( data is null ) continue;
+				try
+				{
+					var poses = new DbaFile( data, path );
+					if ( poses.Animations.TryGetValue( path, out var animation ) ) found.Add( (name, poses, animation, false) );
+				}
+				catch ( Exception e )
+				{
+					Log.Warning( $"Crysis: couldn't read {path}: {e.Message}" );
+				}
+			}
 			return found;
 		}
 

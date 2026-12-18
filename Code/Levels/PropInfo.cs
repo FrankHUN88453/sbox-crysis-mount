@@ -18,6 +18,9 @@ public sealed class PropInfo
 	public float Mass, Density;
 	public bool RigidBody, Pushable;
 
+	/// <summary>Whether the suit's off hand can take it up and throw it (the entity's bPickable).</summary>
+	public bool Pickable;
+
 	public float Health, DamageThreshold;
 	public bool BulletProof, BlastProof;
 
@@ -37,7 +40,7 @@ public sealed class PropInfo
 	public PropInfo Clone() => new()
 	{
 		Model = Model, DestroyedModel = DestroyedModel,
-		Mass = Mass, Density = Density, RigidBody = RigidBody, Pushable = Pushable,
+		Mass = Mass, Density = Density, RigidBody = RigidBody, Pushable = Pushable, Pickable = Pickable,
 		Health = Health, DamageThreshold = DamageThreshold, BulletProof = BulletProof, BlastProof = BlastProof,
 		Explodes = Explodes, BlastDamage = BlastDamage, BlastRadius = BlastRadius, BlastDelay = BlastDelay,
 		BlastEffect = BlastEffect, BurnEffect = BurnEffect, BlastDecal = BlastDecal, DebrisLife = DebrisLife,
@@ -67,6 +70,7 @@ public sealed class PropInfo
 		info.Density = Number( properties, "fDensity", info.Density );
 		info.RigidBody = Flag( properties, "bRigidBody", info.RigidBody );
 		info.Pushable = Flag( properties, "bPushableByPlayers", info.Pushable );
+		info.Pickable = Flag( properties, "bPickable", info.Pickable );
 
 		var physics = properties.Child( "Physics" );
 		if ( physics is not null )

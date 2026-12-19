@@ -302,7 +302,9 @@ public static class MaterialEffects
 		lock ( _lock )
 		{
 			if ( !_samples.TryGetValue( key, out found ) )
-				_samples[key] = found = Samples( mount, parts[0], parts[2] );
+				_samples[key] = found = parts[1].StartsWith( "footstep", StringComparison.OrdinalIgnoreCase )
+					? Steps( mount, parts[0], parts[2] )
+					: Samples( mount, parts[0], parts[2] );
 		}
 		if ( found.Count == 0 ) return;
 
@@ -315,11 +317,47 @@ public static class MaterialEffects
 	/// <summary>Where the game's own surface has no recordings of its own, the nearest that has.</summary>
 	static readonly Dictionary<string, string> Nearest = new( StringComparer.OrdinalIgnoreCase )
 	{
-		["grass"] = "dirt", ["soil"] = "dirt", ["gravel"] = "dirt", ["mud"] = "dirt", ["wet"] = "dirt", ["snow"] = "sand",
+		["grass"] = "vegetation", ["soil"] = "dirt", ["gravel"] = "dirt", ["mud"] = "dirt", ["wet"] = "dirt", ["snow"] = "sand",
 		["rock"] = "concrete", ["asphalt"] = "concrete", ["tile"] = "concrete", ["vegetation"] = "wood_hollow",
 		["cardboard"] = "wood_hollow", ["plastic"] = "dull", ["rubber"] = "dull", ["fabric"] = "dull", ["metal"] = "metal_thick",
-		["glass"] = "glass_thick", ["water"] = "water_splash",
+		["glass"] = "glass_thick", ["water"] = "water_splash", ["log"] = "dull", ["vehicle"] = "glass_thick",
 	};
+
+	/// <summary>
+	/// The game's footstep recordings by the surface its events name: they are filed as "f_&lt;ground&gt;_walk_01",
+	/// with the ground in a word of its own ("drysand", "woodhollow", "_dirt").
+	/// </summary>
+	static readonly (string Surface, string Ground)[] StepGrounds =
+	{
+		("sand_wet", "wetsand"), ("sand", "drysand"), ("snow", "drysand"), ("ice", "ice"), ("concrete_wet", "concretewet"), ("wet", "concretewet"),
+		("concrete", "_concrete"), ("tile", "_concrete"), ("asphalt", "_concrete"), ("rock", "_concrete"), ("road", "_concrete"),
+		("grass", "grasstall"), ("vegetation", "vegetation"), ("leaves", "vegetation"), ("twigs", "twigs"), ("canopy", "vegetation"),
+		("gravel", "gravel"), ("pebble", "gravel"), ("mud", "mud"), ("water", "waterkneedeep"),
+		("chainlink", "metalchainlink"), ("grate", "metalgrate"), ("rubble_metal", "rubblemetal"), ("rubble_wood", "rubblewood"),
+		("rubble_stone", "rubblestone"), ("rubble", "rubblemixed"), ("metal", "metalthick"), ("wood", "woodhollow"),
+		("dirt", "_dirt"), ("soil", "_dirt"),
+	};
+
+	static List<string> Steps( GameMount mount, string group, string name )
+	{
+		string project = PakFile.Normalize( group ).TrimEnd( '/' );
+		var banks = new List<GameMount.SoundBank>();
+		foreach ( var bank in new[] { "_combined", "" }.Select( x => mount.FindBank( $"{project}/{project.Split( '/' ).Last()}{x}" ) ) )
+			if ( bank is not null ) banks.Add( bank );
+
+		string surface = name.ToLowerInvariant();
+		string ground = StepGrounds.FirstOrDefault( x => surface.Contains( x.Surface ) ).Ground ?? "_dirt";
+		foreach ( var want in new[] { ground, "_dirt" } )
+		{
+			var hits = new List<string>();
+			foreach ( var bank in banks )
+				foreach ( var sample in bank.File.Samples.Where( x => x.Codec != FsbFile.Codec.Unknown ).Select( x => PakFile.Normalize( x.Name ) ).Distinct() )
+					if ( Regex.Replace( sample, @"_?\d+$", "" ) == $"f_{want}_walk" )
+						hits.Add( mount.AssetPath( $"{bank.Folder}/{sample}.vsnd" ) );
+			if ( hits.Count > 0 ) return hits;
+		}
+		return new List<string>();
+	}
 
 	static List<string> Samples( GameMount mount, string group, string name )
 	{

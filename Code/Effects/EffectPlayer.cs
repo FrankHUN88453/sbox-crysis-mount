@@ -25,6 +25,76 @@ public sealed class EffectExpiry : Component
 /// <summary>
 /// A small solid piece thrown by an effect: it flies, falls, and comes to rest on whatever it lands on.
 /// </summary>
+/// <summary>
+/// The game's particle turbulence, which this engine's particles don't have: each particle wanders at random in every
+/// direction (Turbulence3DSpeed) and circles about the up axis (TurbulenceSize and TurbulenceSpeed), as a butterfly
+/// flutters about instead of flying off in a line.
+/// </summary>
+public sealed class EffectTurbulence : Component
+{
+	/// <summary>How hard each particle is pushed about, in inches a second each second.</summary>
+	public float Wander;
+	/// <summary>The circle's radius in inches and its speed in degrees a second.</summary>
+	public float SwirlSize, SwirlSpeed;
+	/// <summary>The fastest a particle may go while wandering, in inches a second; zero for no limit.</summary>
+	public float Fastest;
+	/// <summary>The share of its speed a particle loses each second to the air (the game's AirResistance).</summary>
+	public float Drag;
+
+	static float Seed( Particle p )
+	{
+		float x = MathF.Sin( p.StartPosition.x * 12.9898f + p.StartPosition.y * 78.233f + p.StartPosition.z * 37.719f + p.BornTime * 4.1f ) * 43758.547f;
+		return x - MathF.Floor( x );
+	}
+
+	ParticleEffect _effect;
+
+	protected override void OnEnabled()
+	{
+		_effect = Components.Get<ParticleEffect>();
+		if ( _effect.IsValid() ) _effect.OnPreStep += Step;
+	}
+
+	protected override void OnDisabled()
+	{
+		if ( _effect.IsValid() ) _effect.OnPreStep -= Step;
+		_effect = null;
+	}
+
+	void Step( float delta )
+	{
+		if ( !_effect.IsValid() || delta <= 0f ) return;
+		float now = Time.Now;
+		float turn = SwirlSpeed * MathF.PI / 180f;
+		float slowed = Drag > 0f ? MathF.Exp( -Drag * delta ) : 1f;
+		foreach ( var p in _effect.Particles )
+		{
+			if ( Drag > 0f ) p.Velocity *= slowed;
+
+			if ( Wander > 0f )
+			{
+				// Smooth noise of its own for each particle, changing about once a second. Its seed comes from where and
+				// when it was born: the engine's own random numbers aren't filled in for every emitter.
+				float seed = Seed( p ) * 977f;
+				var push = new Vector3(
+					Sandbox.Utility.Noise.Perlin( seed, now * 1.3f, 11f ) - 0.5f,
+					Sandbox.Utility.Noise.Perlin( seed, now * 1.3f, 37f ) - 0.5f,
+					Sandbox.Utility.Noise.Perlin( seed, now * 1.3f, 71f ) - 0.5f ) * 4f;
+				p.Velocity += push * Wander * delta;
+				// No faster than the game lets it fly: its air resistance holds it to about its starting speed.
+				if ( Fastest > 0f && p.Velocity.Length > Fastest ) p.Velocity = p.Velocity.Normal * Fastest;
+			}
+
+			if ( SwirlSize > 0f && turn != 0f )
+			{
+				float phase = p.Age * turn + Seed( p ) * 7.3f * MathF.Tau;
+				float before = phase - turn * delta;
+				p.Position += new Vector3( MathF.Cos( phase ) - MathF.Cos( before ), MathF.Sin( phase ) - MathF.Sin( before ), 0f ) * SwirlSize;
+			}
+		}
+	}
+}
+
 public sealed class EffectDebris : Component
 {
 	[Property] public Vector3 Velocity { get; set; }
@@ -74,11 +144,16 @@ public static class EffectPlayer
 	/// <summary>How long an emitter the game leaves running for ever is kept going, for the effect being built.</summary>
 	static float Sustain = 1.5f;
 
+	/// <summary>Whether the effect being built keeps going for as long as it stands, as the level's own effects do.</summary>
+	static bool Forever;
+	/// <summary>The layer being made is a stream too slow for the engine's emitter, let out in bursts instead.</summary>
+	static bool Slow;
+
 	/// <summary>
 	/// Play an effect by the name the game's scripts use for it. Returns the object holding it, or null
 	/// when the effect isn't there or has nothing this can draw.
 	/// </summary>
-	public static GameObject Play( string name, Vector3 position, Rotation rotation, GameObject follow = null, bool overlay = false, float longest = 4f, float scale = 1f, float sustain = 1.5f )
+	public static GameObject Play( string name, Vector3 position, Rotation rotation, GameObject follow = null, bool overlay = false, float longest = 4f, float scale = 1f, float sustain = 1.5f, bool forever = false )
 	{
 		if ( Application.IsDedicatedServer ) return null;
 
@@ -95,14 +170,23 @@ public static class EffectPlayer
 
 		float life = 0f;
 		Sustain = sustain;
-		Build( mount, effect, root, overlay, scale, longest, ref life );
+		Forever = forever;
+		try
+		{
+			Build( mount, effect, root, overlay, scale, longest, ref life );
+		}
+		finally
+		{
+			Forever = false;
+		}
+
 		if ( root.Children.Count == 0 )
 		{
 			root.Destroy();
 			return null;
 		}
 
-		root.AddComponent<EffectExpiry>().After = Math.Min( longest, life ) + 0.1f;
+		if ( !forever ) root.AddComponent<EffectExpiry>().After = Math.Min( longest, life ) + 0.1f;
 		return root;
 	}
 
@@ -211,7 +295,10 @@ public static class EffectPlayer
 			return;
 		}
 
-		var go = new GameObject( parent, true, layer.Name ?? "layer" );
+		// Made switched off and switched on once set up: a particle emitter put on a live object starts at once with its
+		// own defaults (a burst of a hundred, then on and on), before any of the game's numbers reach it, and an effect
+		// meant to go off once went on pouring as if played again and again.
+		var go = new GameObject( parent, false, layer.Name ?? "layer" );
 		var effect = go.AddComponent<ParticleEffect>();
 		effect.Lifetime = new ParticleFloat( shortest, lifetime );
 		effect.Space = layer.Relative ? ParticleEffect.SimulationSpace.Local : ParticleEffect.SimulationSpace.World;
@@ -222,10 +309,13 @@ public static class EffectPlayer
 		effect.Scale = Shape( layer.Size, ( model is null ? Metre : 1f ) * scale );
 
 		// Smoke is lit and softened by the game's own shaders; drawn plainly it has to be thinner to read the same.
-		effect.Alpha = Shape( layer.Alpha, layer.Additive || model is not null ? 1f : 0.3f );
+		// (Only big soft puffs: drops, sparks and the like, a hand's width or less, keep the game's own strength.)
+		effect.Alpha = Shape( layer.Alpha, layer.Additive || model is not null || layer.Size.Base < 0.3f ? 1f : 0.3f );
 		effect.Gradient = Tint( layer );
 		effect.StartVelocity = new ParticleFloat( layer.Speed.Low * Metre * scale, layer.Speed.Base * Metre * scale );
-		effect.Damping = layer.Drag;
+		// The game's air resistance takes a share of the speed each second; this engine's damping takes off a fixed
+		// amount instead, and stopped a butterfly dead in a fraction of a second. It is done by EffectTurbulence below.
+		effect.Damping = 0f;
 		if ( layer.RandomAngle > 0f ) effect.Roll = new ParticleFloat( 0f, layer.RandomAngle );
 		if ( layer.Stretch > 0f ) effect.Stretch = 1f + layer.Stretch;
 
@@ -237,10 +327,24 @@ public static class EffectPlayer
 			effect.ForceScale = 1f;
 		}
 
-		var emitter = go.AddComponent<ParticleConeEmitter>();
-		emitter.ConeAngle = Math.Clamp( layer.EmitAngle, 1f, 180f );
-		emitter.ConeNear = 0f;
-		emitter.ConeFar = Math.Max( 0.5f, layer.Offset * Metre * scale );
+		// Started anywhere in a box round the emitter where the game scatters them; otherwise from its point, in a cone.
+		ParticleEmitter emitter;
+		if ( layer.Scatter.LengthSquared > 0.0001f )
+		{
+			var box = go.AddComponent<ParticleBoxEmitter>();
+			// The game's emitter points along its y axis, which is this one's forward (x); across are its x and z.
+			box.Size = new Vector3( layer.Scatter.y, layer.Scatter.x, layer.Scatter.z ) * 2f * Metre * scale;
+			go.LocalPosition += Vector3.Forward * layer.Raise * Metre * scale;
+			emitter = box;
+		}
+		else
+		{
+			var cone = go.AddComponent<ParticleConeEmitter>();
+			cone.ConeAngle = Math.Clamp( layer.EmitAngle, 1f, 180f );
+			cone.ConeNear = 0f;
+			cone.ConeFar = Math.Max( 0.5f, layer.Offset * Metre * scale );
+			emitter = cone;
+		}
 		emitter.Loop = false;
 		emitter.DestroyOnEnd = false;
 		emitter.Delay = layer.SpawnDelay;
@@ -250,9 +354,23 @@ public static class EffectPlayer
 		{
 			emitting = Math.Min( layer.EmitterLife > 0f ? layer.EmitterLife : Sustain, longest );
 			emitter.Rate = Math.Min( count / lifetime, 60f );
+			// Joined into one ribbon, the drops must come close enough for their trails to meet.
+			if ( layer.Connected ) emitter.Rate = Math.Clamp( count / lifetime, 30f, 60f );
 			emitter.Burst = 0f;
 			emitter.Duration = emitting;
 			effect.MaxParticles = Math.Clamp( (int)( emitter.Rate.ConstantValue * lifetime ) + 2, 2, 96 );
+
+			// This engine's emitter lets out nothing at all at under one a second (five butterflies over their twenty
+			// seconds): such a slow stream comes out at once instead, each living a different while, so they don't
+			// all go together.
+			if ( emitter.Rate.ConstantValue < 1f )
+			{
+				emitter.Rate = 0f;
+				emitter.Burst = count;
+				effect.MaxParticles = count;
+				effect.Lifetime = new ParticleFloat( lifetime * 0.5f, lifetime );
+				Slow = true;
+			}
 		}
 		else
 		{
@@ -264,12 +382,34 @@ public static class EffectPlayer
 
 		life = Math.Max( life, layer.SpawnDelay + emitting + lifetime );
 
+		// A level's effect starts over each time it ends: a stream keeps pouring, a burst comes again.
+		if ( Forever )
+		{
+			emitter.Loop = true;
+			// A slow stream (five butterflies over their twenty seconds) needs a window as long as a particle lives, or
+			// none comes out in it at all.
+			emitter.Duration = layer.Continuous && !Slow
+				? ( layer.EmitterLife > 0f ? layer.EmitterLife : Math.Max( 2f, lifetime ) )
+				: Math.Max( lifetime, 0.5f );
+		}
+		Slow = false;
+
 		var sprite = go.AddComponent<ParticleSpriteRenderer>();
 		sprite.Additive = layer.Additive;
 		sprite.Shadows = false;
 		sprite.Lighting = !layer.Additive;
 		sprite.Scale = 1f;
 		sprite.DepthFeather = overlay ? 0f : 4f;
+
+		// A trail behind each particle, as long as the game's tail says, in seconds of its flight: a pouring stream
+		// reads as a stream of falling drops, a spark as its streak. Joined particles trail at least to the one before.
+		float tail = layer.Tail;
+		if ( layer.Connected && emitter.Rate.ConstantValue > 0f ) tail = MathF.Max( tail, 2f / emitter.Rate.ConstantValue );
+		if ( tail > 0f )
+		{
+			sprite.VelocityStretch = true;
+			sprite.StretchTime = Math.Clamp( tail, 0.01f, 2f );
+		}
 
 		// The sheet holds a number of looks to pick from, each followed by its frames of animation.
 		int variant = Random.Shared.Next( layer.Variants );
@@ -278,13 +418,52 @@ public static class EffectPlayer
 		if ( frames > 1 )
 			sprite.Sprite = Sprite.FromTextures( tiles.Skip( first ).Take( frames ), layer.FrameRate > 0f ? layer.FrameRate : frames / lifetime );
 		else
-			sprite.Texture = tiles[first];
+			sprite.Sprite = Sprite.FromTexture( tiles[first] );
 
 		if ( overlay )
 		{
 			sprite.RenderOptions.Game = false;
 			sprite.RenderOptions.Overlay = true;
 		}
+
+		// Butterflies and the like wander and circle as they fly, and keep out of the ground; and anything the air
+		// slows is slowed here.
+		bool swirls = layer.SwirlSize > 0f && layer.SwirlSpeed != 0f;
+		if ( layer.Wander > 0f || swirls || layer.Drag > 0f )
+		{
+			var flutter = go.AddComponent<EffectTurbulence>();
+			flutter.Wander = layer.Wander * Metre * scale;
+			flutter.SwirlSize = swirls ? layer.SwirlSize * Metre * scale : 0f;
+			flutter.SwirlSpeed = layer.SwirlSpeed;
+			flutter.Drag = layer.Drag;
+			// Only where nothing slows it does a wandering particle need holding to about the game's speed.
+			flutter.Fastest = layer.Drag > 0f ? 0f : MathF.Max( layer.Speed.Base, 1f ) * 1.5f * Metre * scale;
+		}
+
+		if ( layer.FacesFlight ) sprite.FaceVelocity = true;
+
+		// Glow-worms light the leaves about them.
+		if ( layer.LightRadius > 0f && layer.LightStrength > 0f && !overlay )
+		{
+			var lights = go.AddComponent<ParticleLightRenderer>();
+			lights.MaximumLights = Math.Min( count, 16 );
+			lights.Ratio = 1f;
+			lights.CastShadows = false;
+			lights.UseParticleColor = true;
+			lights.Scale = layer.LightRadius * Metre * scale;
+			lights.Brightness = layer.LightStrength;
+		}
+
+		// Only what flies or crawls about freely is kept out of the ground: drops poured from a hole start against the
+		// container's own shell, and would stop dead on it.
+		if ( layer.Collides && ( layer.Wander > 0f || swirls ) && count <= 32 )
+		{
+			effect.Collision = true;
+			effect.CollisionRadius = MathF.Max( 1f, layer.Size.Base * Metre * scale * 0.25f );
+			effect.Bounce = 0.3f;
+		}
+
+		go.Enabled = true;
 	}
 
 	static ParticleFloat Shape( Varying value, float scale )

@@ -8,6 +8,23 @@ This is an unofficial fan project. It is not affiliated with, endorsed by or sup
 
 The assembly is named after the studio rather than the game so that it can hold mounts for more than one of its games. Crysis Remastered is the only one so far; its assets live under `mount://crysisremastered/`.
 
+## Supported games
+
+What the Crytek mount supports so far:
+
+| Game | Steam app | Status | What works |
+| --- | --- | --- | --- |
+| Crysis Remastered (Crysis 1) | 1715130 | **Supported** (work in progress) | Models, textures, sounds and music; the eleven hand-held weapons with their accessories and scopes; soldiers and animals; vehicles; props; the nanosuit with its HUD, mode ring and effects; all eleven single-player levels as maps, with their own pictures in the map picker, weather particles and colour filters |
+| Crysis Warhead | 17330 | Not supported yet | Planned |
+| Crysis 2 Remastered | 1715140 | Not supported yet | Planned |
+| Crysis 3 Remastered | 1715150 | Not supported yet | Planned |
+
+Only games installed through Steam on the same machine can be read.
+
+## Feedback and bug reports
+
+Found a bug or something that looks wrong? Please report it on the [GitHub issues page](https://github.com/FrankHUN88453/sbox-crysis-mount/issues). Say which game and level it happened in, what you did, and add a screenshot if you can.
+
 ## Status
 
 Work in progress, and rough. It was developed against the `island` level, the eleven hand-held weapons, the game's soldiers and animals, its vehicles and its props; other levels load through the same code but have not been checked. Expect missing features and wrong-looking things. See [Known gaps](#known-gaps).
@@ -49,13 +66,16 @@ To work on the mount instead, clone this repository into `<s&box install>/mounts
 | Prop archetypes (`libs/entityarchetypes/props.xml`) | Spawnable barrels, crates and tanks that break, explode or leak as in the game |
 | `.gfx` HUD movies, `libs/ui/*.xml` and the English text table | The game's own HUD screens, played as they are: the suit readout and menu, the accessory screen, scopes and crosshairs |
 | Material effect flow graphs and the game's `.cfg` settings | The suit's mode-change picture effects, recharge and healing timings |
+| Level time of day (Levels, photo filter, saturation, contrast, brightness, selective colour) | The level's own colour grading over the view |
+| Light entities with beam materials | Volumetric light shafts from the lamps |
+| `Levels/<name>/<Name>_preview.dds` | The level's picture in the map picker |
 
 ## Using it
 
 - **Assets**: models, textures and sounds show up in the asset browser under the mount.
 - **Weapons**: spawnable prefabs under `weapons/`. Hold secondary attack to aim. `T` raises the weapon and opens the game's own accessory screen; click an accessory to fit or remove it.
 - **Pickups**: prefabs under `items/` (ammunition boxes, a medical kit, an energy cell).
-- **Levels**: the game's levels are listed as maps wherever s&box lets you choose one (Maps > Mounts > Crysis Remastered). `crysis_level <name>` in the console (host only) swaps the running map for one, for example `crysis_level island`. Level prefabs are also listed under `levels/`.
+- **Levels**: the game's levels are listed as maps wherever s&box lets you choose one (Maps > Mounts > Crysis Remastered). Each one shows the game's own preview picture of it. `crysis_level <name>` in the console (host only) swaps the running map for one, for example `crysis_level island`. Level prefabs are also listed under `levels/`.
 - **Characters**: soldiers and animals under their own group in the spawn list. Nobody is placed in advance.
 - **Vehicles**: prefabs under `vehicles/`. Use to get in; the free seat nearest you is taken.
 - **Props**: prefabs under `props/`: barrels, crates and tanks with the game's own behaviour (explosive barrels burn and blow up, oil drums leak and leave a pool).
@@ -66,7 +86,7 @@ Objects the game stores with a broken state fall apart when damaged, structures 
 ## Known gaps
 
 - Only some of the game's HUD screens are played (suit, accessory screen, scopes, crosshairs). The suit's misted-screen effect on cloaking has no counterpart and is left out; its colour washes are approximated by a tint over the view.
-- Levels: no roads, decals, scripted events or cut scenes; characters and vehicles are not placed from the level. The sky and water are s&box's own. Terrain uses the level's colour map only, without detail layers, so it is blurry up close.
+- Levels: no roads, scripted events or cut scenes; characters and vehicles are not placed from the level (on purpose: it is a sandbox). Lightning, distant rain and screen rain drops that the game starts from its scripts are not played. The sky is s&box's own; the sea is s&box's water coloured with the level's own ocean settings. Terrain uses the level's colour map only, without detail layers, so it is blurry up close.
 - Materials are approximated with the mount's own shader and the standard ones; material overrides placed per object in a level are ignored.
 - After the editor hot-reloads the mount's code, the first-person weapon can draw as a red checker; restarting the editor fixes it.
 - Particle effects are a simplified translation; refraction and anything shader driven is skipped.

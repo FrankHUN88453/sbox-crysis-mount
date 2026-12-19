@@ -151,7 +151,6 @@ public sealed partial class MountedWeapon
 
 	bool _aiming;
 	float _aim;
-	float _baseFieldOfView;
 
 	public bool IsAiming => _aiming;
 
@@ -258,6 +257,7 @@ public sealed partial class MountedWeapon
 		if ( through != _through && ViewModel.IsValid() )
 		{
 			_through = through;
+			if ( !through ) RestoreScopeLayer();
 			// Faded out rather than switched off: the weapon's animations still have to run behind the scope. The
 			// scope itself stays, drawn as the game draws it at the eye (see PlaceViewModel), and where the game has
 			// a model of its own for the eye that is shown in the scope's place.
@@ -271,6 +271,16 @@ public sealed partial class MountedWeapon
 				string want = through && at.Eye.Length > 0 ? at.Eye : Accessories.Where( x => NameOf( x ) == at.Accessory ).Select( ModelOf ).FirstOrDefault();
 				if ( want is not null && scopeModel.Model?.ResourcePath != want ) scopeModel.Model = Model.Load( want );
 				ShowEyeGlass( scopeModel, !through );
+				// Looked through, the scope is drawn with the scene rather than over it, so the blur the game lays
+				// over the view falls on it too, as in the game.
+				// Lowered again, it goes back to the layer it was drawn on with the weapon.
+				if ( through && _scopeLayer is null ) _scopeLayer = (scopeModel, scopeModel.RenderOptions.Game, scopeModel.RenderOptions.Overlay);
+				if ( through )
+				{
+					scopeModel.RenderOptions.Game = true;
+					scopeModel.RenderOptions.Overlay = false;
+				}
+				else RestoreScopeLayer();
 			}
 		}
 		_scopeAtEye = through && scopePart is not null && sight is { Near: > 0f } ? scopePart : null;
@@ -278,7 +288,7 @@ public sealed partial class MountedWeapon
 		_scopeOffset = sight?.Offset;
 		BlurWhileZoomed( sight?.Mask, sight?.Blur ?? 0f );
 
-		if ( !through ) return;
+		if ( !through ) { _scopeReach = null; return; }
 
 		// The movie's stage is 1024 by 768; on a wider screen more of it is shown to either side. The game
 		// moves the picture to the middle of the screen in its own code; here that is done by where the
@@ -296,6 +306,13 @@ public sealed partial class MountedWeapon
 		var hud = Scene.Camera.Hud;
 		var all = new Rect( 0f, 0f, Screen.Width, Screen.Height );
 		screen.Draw( hud, new Rect( 512f - wide * 0.5f + shift.x, shift.y, wide, 768f ), all );
+
+		// How far out the scope's picture reaches from the middle of the screen, up and down (its crosshair's posts
+		// end on the round of the glass): the scope's glass is made to reach as far. A picture of a few marks only
+		// near the middle says nothing of the glass.
+		_scopeReach = screen.Ink is { } ink && ink.Height > Screen.Height * 0.5f && ink.Height < Screen.Height * 0.95f
+			? MathF.Max( Screen.Height * 0.5f - ink.Top, ink.Bottom - Screen.Height * 0.5f ) / Screen.Height
+			: null;
 
 	}
 
@@ -332,6 +349,20 @@ public sealed partial class MountedWeapon
 	}
 
 	Weapons.ScopeBlur _blur;
+
+	/// <summary>How far the scope's own picture reaches from the middle, as a share of the screen's height; null without one.</summary>
+	float? _scopeReach;
+	(ModelRenderer Renderer, bool Game, bool Overlay)? _scopeLayer;
+
+	void RestoreScopeLayer()
+	{
+		if ( _scopeLayer is { } was && was.Renderer.IsValid() )
+		{
+			was.Renderer.RenderOptions.Game = was.Game;
+			was.Renderer.RenderOptions.Overlay = was.Overlay;
+		}
+		_scopeLayer = null;
+	}
 	GameObject _ownEye;
 
 	/// <summary>The model the game shows at the eye for a weapon's own scope, shown only while looked through.</summary>
@@ -379,6 +410,7 @@ public sealed partial class MountedWeapon
 		}
 		_blur.Amount = amount;
 		_blur.Fade = Math.Clamp( _aim, 0f, 1f );
+		_blur.Round = _scopeAtEye.IsValid();
 		_blur.Enabled = _blur.Mask is not null;
 	}
 
@@ -401,13 +433,14 @@ public sealed partial class MountedWeapon
 			return;
 		}
 		_spread = scope;
+		if ( scope.Components.Get<BoneRider>() is { Enabled: true } rider ) rider.Enabled = false;
 
 		// The game's view angles are measured top to bottom.
 		float aspect = Screen.Width / MathF.Max( 1f, Screen.Height );
 		// The scope is drawn as at the sight's first zoom stage whatever stage it is at: the game draws it with its
 		// own fixed view angle, and the layer it is drawn on here does not narrow with the further stages.
 		float first = Sight is { Stages.Length: > 0 } st ? Math.Max( 1f, st.Stages[0] ) : SightZoom;
-		float fov = camera.FieldOfView * ( 1f + ( SightZoom - 1f ) * _aim ) / ( 1f + ( first - 1f ) * _aim );
+		float fov = view.FieldOfView * ( 1f + ( SightZoom - 1f ) * _aim ) / ( 1f + ( first - 1f ) * _aim );
 		float half = fov.DegreeToRadian() * 0.5f;
 		float sceneHalf = camera.FovAxis == CameraComponent.Axis.Vertical ? half : MathF.Atan( MathF.Tan( half ) / aspect );
 		float nearHalf = ( _nearView * 0.5f ).DegreeToRadian();
@@ -434,6 +467,38 @@ public sealed partial class MountedWeapon
 			// sideways offset is measured from the model's origin rather than from its tube.
 			var want = view.Position + view.Rotation.Forward * offset.y * GameMount.Scale;
 			scope.WorldPosition = want - rotation * ( middle * scope.WorldScale );
+
+			// Where the game blurs around the scope, its tube is made as wide on the screen as the blur's sharp
+			// round: the scope's rim rings the clear view and the blur starts at its edge.
+			if ( _blur.IsValid() && _blur.Enabled && _blur.Round )
+			{
+				var glassMiddle = GameMount.Current?.SubsetMiddle( model.ResourcePath, "refraction" ) ?? model.Bounds.Center;
+				// How wide the scope's glass looks from the eye: the farthest of its points from the line of sight,
+				// each over its depth. The glass is made to fill the blur's sharp round, so all that is sharp is
+				// the view through it, and the scope's body round it lies under the blur, as in the game.
+				var eyeAt = view.Position;
+				float rim = 0f, eye = 1f;
+				if ( GameMount.Current?.SubsetPoints( model.ResourcePath, "refraction" ) is { Length: > 2 } glassPoints )
+				{
+					foreach ( var point in glassPoints )
+					{
+						float depth = Vector3.Dot( rotation * ( point * scope.WorldScale ) + scope.WorldPosition - eyeAt, forward );
+						if ( depth <= 0.01f ) continue;
+						var d = point - glassMiddle; d[along] = 0f;
+						rim = MathF.Max( rim, d.Length / depth );
+					}
+				}
+				float viewHalf = view.FieldOfView.DegreeToRadian() * 0.5f;
+				float tanHalf = camera.FovAxis == CameraComponent.Axis.Vertical ? MathF.Tan( viewHalf ) : MathF.Tan( viewHalf ) / aspect;
+				if ( rim > 0.01f && eye > 0.01f )
+				{
+					float across = ( _scopeReach ?? _blur.Clear ) * 2f * tanHalf / rim;
+					float raised = Math.Clamp( ( _aim - 0.85f ) / 0.15f, 0f, 1f );
+					across = 1f + ( across - 1f ) * raised;
+					scope.WorldScale = along == 0 ? new Vector3( 1f, across, across ) : along == 1 ? new Vector3( across, 1f, across ) : new Vector3( across, across, 1f );
+					scope.WorldPosition = want - rotation * ( middle * scope.WorldScale );
+				}
+			}
 
 			// The game draws its weapons with a nearer near plane than the camera here has. A model for the eye that
 			// starts closer than that is made larger about the eye by as much as it is moved off: it looks the same.
@@ -528,6 +593,17 @@ public sealed partial class MountedWeapon
 					var against = renderer.WorldTransform.ToLocal( bone );
 					shown.LocalPosition = against.Position;
 					shown.LocalRotation = against.Rotation;
+
+					// Set again just before it is drawn, from the bone as the animation holds it then against the
+					// model: a weapon swung about (raised to have its parts changed, say) would otherwise leave
+					// the part a frame behind.
+					var rider = shown.Components.GetOrCreate<BoneRider>();
+					rider.Renderer = renderer;
+					rider.Bone = JointOf( entry );
+					rider.Offset = new global::Transform( Vector3.Zero, Rotation.Identity, 1f );
+					rider.KeepScale = true;
+					// A scope looked through is set at the eye instead (see DrawScopeAtEye).
+					rider.Enabled = shown != _scopeAtEye;
 					continue;
 				}
 
@@ -1176,6 +1252,24 @@ public sealed partial class MountedWeapon
 			_blurBehind.FocusRange = 70f;
 		}
 
+		// Sharp out past the far end of the weapon and all fitted to it, barrel and silencer included.
+		float reach = 60f;
+		if ( ViewModel.IsValid() )
+		{
+			var eye = camera.WorldPosition;
+			var ahead = camera.WorldRotation.Forward;
+			foreach ( var part in ViewModel.Components.GetAll<ModelRenderer>( FindMode.EnabledInSelfAndDescendants ) )
+			{
+				var box = part.Bounds;
+				foreach ( var corner in box.Corners ) reach = MathF.Max( reach, Vector3.Dot( corner - eye, ahead ) );
+			}
+			foreach ( var shown in _shown.Values )
+				if ( shown.IsValid() && shown.Components.Get<ModelRenderer>() is { } fitted )
+					foreach ( var corner in fitted.Bounds.Corners ) reach = MathF.Max( reach, Vector3.Dot( corner - eye, ahead ) );
+		}
+		reach = MathF.Min( reach + 15f, 250f );
+		_blurBehind.FocalDistance = reach * 0.5f;
+		_blurBehind.FocusRange = reach;
 		_blurBehind.BlurSize = 30f * amount;
 	}
 

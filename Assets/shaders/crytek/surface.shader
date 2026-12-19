@@ -102,6 +102,10 @@ public struct CrytekSurface : ISurface
 	[Group( "Plants", 70 ), Range( 0, 8 )] float Bob = 0;
 	[Group( "Plants", 70 ), Range( 0, 6 )] float BendPace = 1;
 
+	// The level's wind, set for the whole scene: which way it blows (x, y) and how much stronger than a breeze it is (z, over 1).
+	// Unset it is a gentle breeze from the usual quarter.
+	[Attribute( "CrysisWind" )] float3 Wind;
+
 	// How much of the shade kept in the fourth value of the vertex colours is laid on the light from all around.
 	[Group( "Plants", 70 ), Range( 0, 1 )] float ShadeByFourth = 0;
 
@@ -138,13 +142,17 @@ public struct CrytekSurface : ISurface
 	/// The plant moved by the clock, and the mesh's colour made linear once per vertex.
 	public void Vertex( inout WorldVertexInput v, inout Varyings values )
 	{
+		float2 windWay = dot( Wind.xy, Wind.xy ) > 0.0001 ? normalize( Wind.xy ) : float2( 0.8, 0.6 );
+		float windStrength = max( 1.0 + Wind.z, 0.0 );
+
 		if ( Flutter + Bob > 0.0001 )
 		{
 			float own = values.Color.g * 6.2832 + dot( v.ObjectOrigin.xy, float2( 0.031, 0.023 ) );
-			float quick = sin( v.Time * BendPace * 3.1 + own + dot( v.Position.xy, float2( 0.05, 0.07 ) ) );
-			float slow = sin( v.Time * BendPace * 1.1 + own );
-			v.Position += v.Normal * quick * values.Color.r * Flutter;
-			v.Position.z += slow * ( 1.0 - values.Color.b ) * Bob;
+			float pace = BendPace * ( 0.7 + 0.3 * windStrength );
+			float quick = sin( v.Time * pace * 3.1 + own + dot( v.Position.xy, float2( 0.05, 0.07 ) ) );
+			float slow = sin( v.Time * pace * 1.1 + own );
+			v.Position += v.Normal * quick * values.Color.r * Flutter * windStrength;
+			v.Position.z += slow * ( 1.0 - values.Color.b ) * Bob * windStrength;
 		}
 
 		values.Color.rgb = SrgbGammaToLinear( values.Color.rgb );
@@ -155,8 +163,11 @@ public struct CrytekSurface : ISurface
 			// Each plant keeps its own time by where it stands, so a stand of them does not move as one.
 			float tall = max( v.Position.z - v.ObjectOrigin.z, 0.0 );
 			float turn = dot( v.ObjectOrigin.xy, float2( 0.013, 0.017 ) );
-			float lean = sin( v.Time * SwayPace + turn ) + 0.5 * sin( v.Time * SwayPace * 0.63 + turn * 1.7 );
-			v.Position.xy += float2( 0.8, 0.6 ) * lean * tall * tall * 0.00002 * Sway;
+			// Plants lean away from the wind, more the harder it blows, and rock to and fro about that lean.
+			float pace = SwayPace * ( 0.7 + 0.3 * windStrength );
+			float lean = sin( v.Time * pace + turn ) + 0.5 * sin( v.Time * pace * 0.63 + turn * 1.7 );
+			float bent = 0.35 * ( windStrength - 0.5 );
+			v.Position.xy += windWay * ( lean + bent ) * tall * tall * 0.00002 * Sway * windStrength;
 		}
 	}
 

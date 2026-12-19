@@ -68,6 +68,19 @@ public sealed class Inflate
 		return state._out;
 	}
 
+	/// <summary>
+	/// Inflate one stream and say how many bytes of the input it took, for streams laid end to end
+	/// whose stored sizes cannot be trusted to find the next.
+	/// </summary>
+	public static byte[] Decompress( byte[] input, int offset, int length, int outputSize, out int consumed )
+	{
+		var state = new Inflate( input, offset, length, outputSize );
+		state.Run();
+		// Whole bytes still waiting in the bit buffer were read ahead and belong to whatever follows.
+		consumed = state._inPos - state._bitCount / 8 - offset;
+		return state._out;
+	}
+
 	/// <summary>For data whose stated size can't be trusted: inflate up to a limit and return what came out.</summary>
 	public static byte[] DecompressUpTo( byte[] input, int offset, int length, int limit )
 	{

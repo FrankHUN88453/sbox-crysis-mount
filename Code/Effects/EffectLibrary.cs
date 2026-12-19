@@ -42,8 +42,36 @@ public sealed class EffectLayer
 	public Varying Speed;
 	public Varying Alpha = new() { Base = 1f };
 	public float Stretch;
+	/// <summary>
+	/// Seconds of its own flight each particle trails behind it (the game's TailLength): a pouring stream of drops,
+	/// a spark's streak. Zero for none.
+	/// </summary>
+	public float Tail;
+	/// <summary>
+	/// How far from the emitter each particle may start, in metres, either way (the game's RandomOffset): across, along
+	/// the emitter's axis, and across again. A swarm of butterflies starts anywhere in a wide, flat box.
+	/// </summary>
+	public Vector3 Scatter;
+	/// <summary>How far along the emitter's axis particles start, in metres (the game's PositionOffset, its second field).</summary>
+	public float Raise;
+	/// <summary>Random wandering in every direction, as the game's Turbulence3DSpeed: how hard, in metres a second each second.</summary>
+	public float Wander;
+	/// <summary>Circling about the up axis, as the game's TurbulenceSize (metres) and TurbulenceSpeed (degrees a second).</summary>
+	public float SwirlSize, SwirlSpeed;
+	/// <summary>Kept out of the ground and whatever stands on it (the game's SimpleCollision with terrain or static objects).</summary>
+	public bool Collides;
+	/// <summary>Each particle joined to the one before it, into one ribbon (the game's Connection, its first field).</summary>
+	public bool Connected;
 	public float Gravity;
+	/// <summary>
+	/// The game's AirResistance: the share of its speed a particle loses each second, as in thick air - it slows ever
+	/// more gently and never quite stops, so what is pushed about keeps drifting.
+	/// </summary>
 	public float Drag;
+	/// <summary>Turned to point the way it flies (the game's OrientToVelocity): a butterfly flies head first.</summary>
+	public bool FacesFlight;
+	/// <summary>Each particle lights what is around it (the game's LightSource): its reach in metres and its strength.</summary>
+	public float LightRadius, LightStrength;
 	public float EmitAngle;
 	public float RandomAngle;
 	public float RandomSpin;
@@ -105,8 +133,22 @@ public sealed class EffectLibrary
 			layer.Speed = Vary( p.Get( "Speed" ), 0f );
 			layer.Alpha = Vary( p.Get( "Alpha" ), 1f );
 			layer.Stretch = Number( First( p.Get( "Stretch" ) ), 0f );
+			layer.Tail = Number( First( p.Get( "TailLength" ) ), 0f );
+			var scatter = Split( p.Get( "RandomOffset" ) ?? "", ',' );
+			layer.Scatter = new Vector3( Number( Part( scatter, 0 ), 0f ), Number( Part( scatter, 1 ), 0f ), Number( Part( scatter, 2 ), 0f ) );
+			layer.Raise = Number( Part( Split( p.Get( "PositionOffset" ) ?? "", ',' ), 1 ), 0f );
+			layer.Wander = Number( First( p.Get( "Turbulence3DSpeed" ) ), 0f );
+			layer.SwirlSize = Number( First( p.Get( "TurbulenceSize" ) ), 0f );
+			layer.SwirlSpeed = Number( First( p.Get( "TurbulenceSpeed" ) ), 0f );
+			layer.Collides = p.Get( "PhysicsType" ) == "SimpleCollision" && ( p.Get( "CollideTerrain" ) == "true" || p.Get( "CollideStaticObjects" ) == "true" );
+			layer.Connected = string.Equals( First( p.Get( "Connection" ) ), "true", StringComparison.OrdinalIgnoreCase );
 			layer.Gravity = Number( First( p.Get( "GravityScale" ) ), 0f );
 			layer.Drag = Number( First( p.Get( "AirResistance" ) ), 0f );
+			layer.FacesFlight = p.Get( "OrientToVelocity" ) == "true";
+			// "radius,(strength,random,over the emitter's life,curve)": the second field is bracketed, being itself many.
+			var light = Split( p.Get( "LightSource" ) ?? "", ',' );
+			layer.LightRadius = Number( Part( light, 0 ), 0f );
+			layer.LightStrength = Number( First( Unwrap( Part( light, 1 ) ) ?? Part( light, 1 ) ), 0f );
 			layer.Offset = Number( First( p.Get( "PositionOffset" ) ), 0f );
 
 			var angle = Split( p.Get( "EmitAngle" ) ?? "", ',' );

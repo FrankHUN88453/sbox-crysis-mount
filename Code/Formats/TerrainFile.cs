@@ -5,8 +5,8 @@ namespace CrysisMount.Formats;
 
 /// <summary>
 /// The compiled terrain of a level: a tree of squares, each split in four down to sectors,
-/// and each sector holding a grid of heights. Only the heights are read here; the plants and
-/// buildings stored further on in the same file are not.
+/// and each sector holding a grid of heights, then the plants and fixed pieces standing on it.
+/// The level's inside places are read from their own file with <see cref="ReadIndoor"/>.
 /// </summary>
 public sealed class TerrainFile
 {
@@ -23,7 +23,13 @@ public sealed class TerrainFile
 
 		/// <summary>The kind of ground most of the sector is made of, as numbered in the level's own list.</summary>
 		public int Surface;
+
+		/// <summary>The kind of ground at each sample, indexed like <see cref="Heights"/>; <see cref="Hole"/> where the ground is cut away.</summary>
+		public byte[] Kinds;
 	}
+
+	/// <summary>The kind of ground a sample has where the level cuts a hole in its ground, as at the mouth of a cave.</summary>
+	public const byte Hole = 15;
 
 	/// <summary>Length of one side of the whole terrain, in metres.</summary>
 	public float WorldSize { get; private set; }
@@ -87,17 +93,20 @@ public sealed class TerrainFile
 			{
 				// The top twelve bits of a sample are its height, the rest says which kind of ground it is.
 				var counts = new int[16];
-				var sectorData = new Sector { X = minX, Y = minY, Samples = size, Heights = new float[size * size] };
+				var sectorData = new Sector { X = minX, Y = minY, Samples = size, Heights = new float[size * size], Kinds = new byte[size * size] };
 				for ( int i = 0; i < size * size; i++ )
 				{
 					ushort value = BitConverter.ToUInt16( data, heights + i * 2 );
 					sectorData.Heights[i] = start + ( value & 0xFFF0 ) * step;
+					sectorData.Kinds[i] = (byte)( value & 0xF );
 					counts[value & 0xF]++;
 				}
 
+				// The bits name the kind of ground by its number in the level's list itself; the sector's own list after
+				// the samples only says which of those numbers it uses. Fifteen marks a hole.
 				int most = 0;
-				for ( int i = 1; i < 16; i++ ) if ( counts[i] > counts[most] ) most = i;
-				sectorData.Surface = most < kinds ? data[after + most] : -1;
+				for ( int i = 1; i < 15; i++ ) if ( counts[i] > counts[most] ) most = i;
+				sectorData.Surface = counts[most] > 0 ? most : -1;
 
 				_sectors[((int)( minX / sector ), (int)( minY / sector ))] = sectorData;
 			}
@@ -151,6 +160,65 @@ public sealed class TerrainFile
 	/// <summary>Materials a fixture may wear instead of its own.</summary>
 	public List<string> FixtureMaterials { get; } = new();
 
+	/// <summary>
+	/// A piece of ground shaped freely rather than as a height field: an overhang, a cave mouth, a cliff. The game keeps
+	/// its finished surface as a small model of its own, made of the level's kinds of ground.
+	/// </summary>
+	public sealed class Voxel
+	{
+		/// <summary>Where the model's own space lands in the level: three rows, each three turns and a shift.</summary>
+		public System.Numerics.Matrix4x4 Placement = System.Numerics.Matrix4x4.Identity;
+
+		/// <summary>The kinds of ground it is made of, by the names the level gives them.</summary>
+		public string[] Surfaces;
+
+		/// <summary>The finished surface: a model file, kept whole.</summary>
+		public byte[] Model;
+	}
+
+	public List<Voxel> Voxels { get; } = new();
+
+	/// <summary>
+	/// A wave rolling in to the shore: a strip of quads (four corners each, in metres, where the level puts them)
+	/// and how it moves: speed, how long it lives, how far its start wanders and how high it rises, each with a spread.
+	/// </summary>
+	public sealed class Wave
+	{
+		public System.Numerics.Vector3[] Corners;
+		public float Speed, SpeedSpread, Life, LifeSpread, Wander, Height, HeightSpread;
+	}
+
+	public List<Wave> Waves { get; } = new();
+
+	/// <summary>A wave: its box, where it was placed, its corner count at +92, its motion at +108 and its corners from +152.</summary>
+	int TryWave( byte[] data, int p, int end )
+	{
+		if ( p + 152 > end ) return -1;
+		int count = BitConverter.ToInt32( data, p + 92 );
+		if ( count < 4 || count % 4 != 0 || count > 4096 || p + 152 + count * 12 > end ) return -1;
+
+		float F( int at ) => BitConverter.ToSingle( data, p + at );
+		var min = new System.Numerics.Vector3( F( 4 ), F( 8 ), F( 12 ) ) - new System.Numerics.Vector3( 1f );
+		var max = new System.Numerics.Vector3( F( 16 ), F( 20 ), F( 24 ) ) + new System.Numerics.Vector3( 1f );
+		var corners = new System.Numerics.Vector3[count];
+		for ( int i = 0; i < count; i++ )
+		{
+			var c = new System.Numerics.Vector3( F( 152 + i * 12 ), F( 156 + i * 12 ), F( 160 + i * 12 ) );
+			if ( c.X < min.X || c.Y < min.Y || c.X > max.X || c.Y > max.Y ) return -1;
+			corners[i] = c;
+		}
+
+		Waves.Add( new Wave
+		{
+			Corners = corners,
+			Speed = F( 108 ), SpeedSpread = F( 112 ),
+			Life = F( 116 ), LifeSpread = F( 120 ),
+			Wander = F( 124 ),
+			Height = F( 128 ), HeightSpread = F( 132 ),
+		} );
+		return p + 152 + count * 12;
+	}
+
 	public List<Plant> Plants { get; } = new();
 	public List<Fixture> Fixtures { get; } = new();
 
@@ -184,15 +252,32 @@ public sealed class TerrainFile
 			if ( n > back && n <= 4096 && start + (long)n * PlantEntry + 4 <= data.Length )
 			{
 				int fixtures = BitConverter.ToInt32( data, start + n * PlantEntry );
-				if ( fixtures >= 0 && fixtures <= 65536 ) { table = start; count = n; }
+				if ( fixtures >= 0 && fixtures <= 65536 && NamesAt( data, start, n, PlantEntry ) ) { table = start; count = n; }
 			}
 		}
 
-		if ( table < 0 ) return;
+		int next;
+		if ( table >= 0 )
+		{
+			for ( int i = 0; i < count; i++ ) PlantModels.Add( Text( data, table + i * PlantEntry, 256 ) );
+			next = table + count * PlantEntry;
+		}
+		else
+		{
+			// A level without plants (a ship, the inside of the alien ship) has an empty plant table: the first name
+			// is a fixture's, and the fixture table is found the same way.
+			for ( int back = 0; back < 64 && table < 0; back++ )
+			{
+				int start = first - back * FixtureEntry;
+				if ( start < 52 ) break;
+				int n = BitConverter.ToInt32( data, start - 4 );
+				if ( n > back && n <= 65536 && NamesAt( data, start, n, FixtureEntry ) ) table = start;
+			}
 
-		for ( int i = 0; i < count; i++ ) PlantModels.Add( Text( data, table + i * PlantEntry, 256 ) );
+			if ( table < 0 ) return;
+			next = table - 4;
+		}
 
-		int next = table + count * PlantEntry;
 		int fixtureCount = BitConverter.ToInt32( data, next );
 		next += 4;
 		for ( int i = 0; i < fixtureCount && next + ( i + 1 ) * FixtureEntry <= data.Length; i++ )
@@ -205,6 +290,49 @@ public sealed class TerrainFile
 		next += 4;
 		for ( int i = 0; i < materialCount && materialCount <= 65536 && next + ( i + 1 ) * FixtureEntry <= data.Length; i++ )
 			FixtureMaterials.Add( Text( data, next + i * FixtureEntry, FixtureEntry ) );
+	}
+
+	/// <summary>Whether a table of names really starts here: each entry is empty or names a model file.</summary>
+	static bool NamesAt( byte[] data, int start, int count, int stride )
+	{
+		if ( start + (long)count * stride > data.Length ) return false;
+		for ( int i = 0; i < count; i++ )
+		{
+			string name = Text( data, start + i * stride, Math.Min( 256, stride ) );
+			if ( name.Length == 0 ) continue;
+			if ( !name.EndsWith( ".cgf", StringComparison.OrdinalIgnoreCase ) && !name.EndsWith( ".cga", StringComparison.OrdinalIgnoreCase ) ) return false;
+		}
+		return true;
+	}
+
+	/// <summary>
+	/// The level's inside places (rooms, tunnels, the decks of a ship) keep what stands in them in a file of their own:
+	/// first how many rooms, doorways and blockers there are, then each with its outline and its own tree of things,
+	/// stored as the terrain's is. Their fixtures name their models from the terrain's table.
+	/// </summary>
+	public void ReadIndoor( byte[] data )
+	{
+		if ( data is null || data.Length < 20 ) return;
+		int areas = BitConverter.ToInt32( data, 8 ) + BitConverter.ToInt32( data, 12 ) + BitConverter.ToInt32( data, 16 );
+		if ( areas < 0 || areas > 100000 ) return;
+
+		int p = 20;
+		for ( int i = 0; i < areas && p + 264 <= data.Length; i++ )
+		{
+			int block = BitConverter.ToInt32( data, p + 84 );
+			int corners = BitConverter.ToInt32( data, p + 260 );
+			if ( block < 0 || corners < 0 || corners > 10000 ) return;
+
+			int root = p + 264 + corners * 12;
+			if ( root + (long)block > data.Length ) return;
+			if ( block > 0 )
+			{
+				try { ReadObjects( data, root ); }
+				catch ( Exception ) { }
+			}
+
+			p = root + block;
+		}
 	}
 
 	static bool LooksLikeObject( byte[] data, int p )
@@ -273,6 +401,14 @@ public sealed class TerrainFile
 				} );
 				p += 100;
 			}
+			else if ( type == 5 && p + 1152 <= end && TryVoxel( data, p, end ) is int after && after > p )
+			{
+				p = after;
+			}
+			else if ( type == 10 && TryWave( data, p, end ) is int past && past > p )
+			{
+				p = past;
+			}
 			else if ( type == 7 ) p += 116;   // a decal
 			else if ( type == 12 ) p += 68;   // a far-off cloud
 			else
@@ -290,11 +426,57 @@ public sealed class TerrainFile
 		return offset;
 	}
 
+	/// <summary>
+	/// A shaped piece of ground: its box, the names of its kinds of ground (sixteen, 64 bytes each), where it is placed,
+	/// then its surface at a few levels of detail, each squeezed with zlib and stored behind its two sizes.
+	/// Returns where the next thing starts.
+	/// </summary>
+	int TryVoxel( byte[] data, int p, int end )
+	{
+		try { return ReadVoxel( data, p, end ); }
+		catch ( Exception ) { return -1; }
+	}
+
+	int ReadVoxel( byte[] data, int p, int end )
+	{
+		var voxel = new Voxel { Surfaces = new string[16] };
+		for ( int i = 0; i < 16; i++ ) voxel.Surfaces[i] = Text( data, p + 72 + i * 64, 64 );
+
+		float M( int i ) => BitConverter.ToSingle( data, p + 1096 + i * 4 );
+		voxel.Placement = new System.Numerics.Matrix4x4(
+			M( 0 ), M( 4 ), M( 8 ), 0f,
+			M( 1 ), M( 5 ), M( 9 ), 0f,
+			M( 2 ), M( 6 ), M( 10 ), 0f,
+			M( 3 ), M( 7 ), M( 11 ), 1f );
+
+		int levels = BitConverter.ToInt32( data, p + 1144 );
+		if ( levels < 0 || levels > 8 ) throw new InvalidOperationException( "shaped ground makes no sense" );
+
+		int o = p + 1148;
+		for ( int i = 0; i < levels; i++ )
+		{
+			if ( o + 8 > end ) throw new InvalidOperationException( "shaped ground cut short" );
+			int packed = BitConverter.ToInt32( data, o ), size = BitConverter.ToInt32( data, o + 4 );
+			if ( packed < 2 || size <= 0 || size > 64 * 1024 * 1024 || o + 8 + packed > end + 4 ) throw new InvalidOperationException( "shaped ground makes no sense" );
+
+			// Past the two bytes of zlib's own header the stream is plain deflate, and four bytes of check follow it.
+			// The stored size cannot be trusted to find the next one: the stream is read through to its end, and the next
+			// starts on the four-byte step after. The finest level is the one kept.
+			var model = Inflate.Decompress( data, o + 10, Math.Min( packed + 16, end - o - 10 ), size, out int used );
+			if ( i == 0 ) voxel.Model = model;
+			o = ( o + 8 + 2 + used + 4 + 3 ) & ~3;
+		}
+
+		if ( voxel.Model is not null ) Voxels.Add( voxel );
+		return o;
+	}
+
 	static bool LooksLikeNode( byte[] data, int o )
 	{
 		short version = BitConverter.ToInt16( data, o );
 		short holes = BitConverter.ToInt16( data, o + 2 );
-		if ( version < 1 || version > 20 || holes < 0 || holes > 1 ) return false;
+		// The second number holds flags; levels with holes cut in their ground set more than one.
+		if ( version < 1 || version > 20 || holes < 0 || holes > 15 ) return false;
 
 		float width = BitConverter.ToSingle( data, o + 16 ) - BitConverter.ToSingle( data, o + 4 );
 		float depth = BitConverter.ToSingle( data, o + 20 ) - BitConverter.ToSingle( data, o + 8 );

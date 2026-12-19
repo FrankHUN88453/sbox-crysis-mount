@@ -203,6 +203,16 @@ public sealed partial class MountedWeapon : BaseCombatWeapon
 		_reloadDip = _reloadDip.LerpTo( IsReloading ? 1f : 0f, Time.Delta * 8f );
 	}
 
+	/// <summary>
+	/// Looking down the sights narrows the view, more so through a scope. Done last in the camera's chain, after
+	/// the player's view and the suit's own field of view are set, so neither takes the zoom back.
+	/// </summary>
+	protected override void ModifyCamera( CameraComponent camera, ref CameraView view )
+	{
+		base.ModifyCamera( camera, ref view );
+		if ( _aim >= 0.01f ) view.FieldOfView /= 1f + ( SightZoom - 1f ) * _aim;
+	}
+
 	protected override void PlaceViewModel( CameraComponent camera, in CameraView view )
 	{
 		if ( !ViewModel.IsValid() ) return;
@@ -230,10 +240,6 @@ public sealed partial class MountedWeapon : BaseCombatWeapon
 			offset = ViewOffset + new Vector3( -_kick * 1.6f, 0f, bob - _reloadDip * 5f );
 			rotation = view.Rotation * Rotation.From( -_sway.pitch - _kick * 2.5f + _reloadDip * 18f, -_sway.yaw, _reloadDip * -12f );
 		}
-
-		// Looking down the sights narrows the view, more so through a scope.
-		if ( _aim < 0.01f || _baseFieldOfView <= 0f ) _baseFieldOfView = camera.FieldOfView;
-		if ( _aim >= 0.01f ) camera.FieldOfView = _baseFieldOfView / ( 1f + ( SightZoom - 1f ) * _aim );
 
 		ViewModel.WorldPosition = view.Position + view.Rotation * offset;
 		ViewModel.WorldRotation = rotation;

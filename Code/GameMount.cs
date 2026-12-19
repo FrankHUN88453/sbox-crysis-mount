@@ -255,6 +255,9 @@ public sealed class GameMount : BaseGameMount
 		_materials.Clear();
 		_materialFiles.Clear();
 		_banks.Clear();
+		_projects.Clear();
+		_eventFiles.Clear();
+		_eventSamples.Clear();
 		_fallback = null;
 		_cloak = _cloakScreen = null;
 		_flatNormal = _rough = _black = null;
@@ -383,6 +386,128 @@ public sealed class GameMount : BaseGameMount
 	}
 
 	public SoundBank FindBank( string folder ) => _banks.TryGetValue( PakFile.Normalize( folder ), out var bank ) ? bank : null;
+
+	readonly ConcurrentDictionary<string, string> _eventSamples = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, FevFile> _projects = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, string[]> _eventFiles = new( StringComparer.OrdinalIgnoreCase );
+
+	/// <summary>
+	/// Every recording a sound event of the game may play ("Sounds/l_island:amb_natural_animals:ambience_at_the_first_camp"),
+	/// as mount paths, read from the event project of its folder (sounds/l_island/l_island.fev). Empty when the game
+	/// plays nothing for it (its placeholder of silence); null when the project or the event can't be found.
+	/// </summary>
+	public string[] EventSamples( string soundEvent )
+	{
+		if ( string.IsNullOrWhiteSpace( soundEvent ) ) return null;
+		var parts = soundEvent.Trim().Replace( '\\', '/' ).ToLowerInvariant().Split( ':' );
+		if ( parts.Length < 2 ) return null;
+		string project = parts[0].TrimEnd( '/' );
+		project = project[( project.LastIndexOf( '/' ) + 1 )..];
+		if ( project.Length == 0 ) return null;
+		string path = string.Join( ":", parts.Skip( 1 ) );
+
+		return _eventFiles.GetOrAdd( project + ":" + path, _ =>
+		{
+			var own = Played( project, path );
+			if ( own is not null ) return own;
+
+			// The remastered game moved some events to other folders' projects (the tank level's random birds now live
+			// with the village's): the same group and event elsewhere, one that plays something before one that doesn't.
+			string[] silent = null;
+			foreach ( var other in Projects() )
+			{
+				if ( other == project ) continue;
+				var there = Played( other, path );
+				if ( there is null ) continue;
+				if ( there.Length > 0 ) return there;
+				silent ??= there;
+			}
+			if ( silent is not null ) return silent;
+
+			// Last, an event of the same name in another group ("amb_natural:ambience_beach_2" became
+			// "amb_natural_no_battle:ambience_beach_2").
+			string name = ":" + parts[^1];
+			foreach ( var other in Projects() )
+			{
+				var file = _projects.GetOrAdd( other, n => FevFile.Read( ReadFile( $"sounds/{n}/{n}.fev" ) ) );
+				if ( file is null ) continue;
+				foreach ( var key in file.Events.Keys )
+				{
+					if ( !key.EndsWith( name, StringComparison.OrdinalIgnoreCase ) ) continue;
+					var there = Played( other, key );
+					if ( there is { Length: > 0 } ) return there;
+				}
+			}
+			return null;
+		} );
+	}
+
+	/// <summary>The folders under sounds that hold an event project, in a fixed order.</summary>
+	IEnumerable<string> Projects()
+	{
+		return _files.Keys
+			.Where( k => k.StartsWith( "sounds/" ) && k.EndsWith( ".fev" ) )
+			.Select( k => k.Split( '/' ) )
+			.Where( p => p.Length == 3 && p[2] == p[1] + ".fev" )
+			.Select( p => p[1] )
+			.OrderBy( p => p, StringComparer.Ordinal );
+	}
+
+	/// <summary>What an event of one project plays, as <see cref="EventSamples"/> says; null when it isn't there.</summary>
+	string[] Played( string project, string path )
+	{
+		var file = _projects.GetOrAdd( project, name => FevFile.Read( ReadFile( $"sounds/{name}/{name}.fev" ) ) );
+		if ( file is null || !file.Events.TryGetValue( path, out var waves ) ) return null;
+
+		var found = new List<string>();
+		foreach ( var wave in waves )
+		{
+			// The game's stand-in for "nothing here".
+			if ( wave.Name.Contains( "blank", StringComparison.OrdinalIgnoreCase ) ) continue;
+			var bank = FindBank( $"sounds/{project}/{wave.Bank}" );
+			if ( bank is null || wave.Index < 0 || wave.Index >= bank.File.Samples.Count ) continue;
+			var sample = bank.File.Samples[wave.Index];
+			if ( sample.Codec == FsbFile.Codec.Unknown ) continue;
+			string asset = AssetPath( $"{bank.Folder}/{PakFile.Normalize( sample.Name )}.vsnd" );
+			if ( !found.Contains( asset ) ) found.Add( asset );
+		}
+		return found.ToArray();
+	}
+
+	/// <summary>
+	/// The recording a sound event of the game plays ("Sounds/environment:doors:door_wood_1_open"), as a mount path,
+	/// or null. Events and their recordings share a name, give or take the number in it: a recording of the
+	/// same name is taken first, then one that differs only in its numbers.
+	/// </summary>
+	public string EventSample( string soundEvent )
+	{
+		if ( string.IsNullOrWhiteSpace( soundEvent ) ) return null;
+
+		// The game's own event project says exactly; only where it can't be read is the name gone by.
+		var played = EventSamples( soundEvent );
+		if ( played is not null ) return played.Length > 0 ? played[0] : null;
+
+		string name = soundEvent.Split( ':' ).Last().Trim().ToLowerInvariant();
+		if ( name.Length == 0 ) return null;
+
+		return _eventSamples.GetOrAdd( name, key =>
+		{
+			static string Bare( string x ) => System.Text.RegularExpressions.Regex.Replace( x, @"[\d_]+", "" );
+			string bare = Bare( key ), near = null;
+			foreach ( var bank in _banks.Values )
+			{
+				foreach ( var sample in bank.File.Samples )
+				{
+					if ( sample.Codec == FsbFile.Codec.Unknown ) continue;
+					string sampleName = PakFile.Normalize( sample.Name );
+					string path = $"{bank.Folder}/{sampleName}.vsnd";
+					if ( sampleName == key ) return AssetPath( path );
+					if ( near is null && Bare( sampleName ) == bare ) near = AssetPath( path );
+				}
+			}
+			return near;
+		} );
+	}
 
 	/// <summary>
 	/// Load one of the game's textures. <paramref name="dds"/> is the game path ending in .dds.
@@ -617,12 +742,53 @@ public sealed class GameMount : BaseGameMount
 		return (color, normal, tint.WithAlpha( Math.Clamp( node.GetFloat( "Opacity", 1f ), 0f, 1f ) ));
 	}
 
-	XmlNode MaterialFile( string mtl )
+	/// <summary>
+	/// The picture a material draws with and its colour and opacity, for materials drawn by hand here (clouds):
+	/// the material path as a level names it, with or without ".mtl". Null when it can't be read.
+	/// </summary>
+	public (string Picture, Color Tint)? MaterialPicture( string material )
+	{
+		if ( string.IsNullOrWhiteSpace( material ) ) return null;
+		string mtl = PakFile.Normalize( material );
+		if ( !mtl.EndsWith( ".mtl" ) ) mtl += ".mtl";
+		var root = MaterialFile( mtl );
+		if ( root is null ) return null;
+
+		var node = root.Child( "SubMaterials" )?.Children.FirstOrDefault() ?? root;
+		string picture = node.Child( "Textures" )?.ChildrenNamed( "Texture" ).FirstOrDefault( x => x.Get( "Map", "" ) == "Diffuse" )?.Get( "File" );
+		if ( string.IsNullOrEmpty( picture ) ) return null;
+		var tint = ParseColor( node.Get( "Diffuse" ) );
+		return (picture, tint.WithAlpha( Math.Clamp( node.GetFloat( "Opacity", 1f ), 0f, 1f ) ));
+	}
+
+	XmlNode MaterialFile( string mtl ) => MaterialFile( mtl, 0 );
+
+	XmlNode MaterialFile( string mtl, int depth )
 	{
 		return _materialFiles.GetOrAdd( mtl, path =>
 		{
 			var data = ReadFile( path );
-			return data is null ? null : XmlNode.Parse( data );
+			var root = data is null ? null : XmlNode.Parse( data );
+
+			// A part can borrow a material kept in a library of its own (<MaterialRef Name="Materials/alien_level_material/rib_07"/>):
+			// the alien ship's walls and machines are nearly all made that way. The borrowed material takes the part's place.
+			var subs = root?.Child( "SubMaterials" );
+			if ( subs is not null && depth < 4 )
+			{
+				for ( int i = 0; i < subs.Children.Count; i++ )
+				{
+					var part = subs.Children[i];
+					if ( !part.Name.Equals( "MaterialRef", StringComparison.OrdinalIgnoreCase ) ) continue;
+					string name = PakFile.Normalize( part.Get( "Name", "" ) );
+					if ( name.Length == 0 ) continue;
+					if ( !name.EndsWith( ".mtl" ) ) name += ".mtl";
+					if ( name == path ) continue;
+					var borrowed = MaterialFile( name, depth + 1 );
+					if ( borrowed is null ) continue;
+					subs.Children[i] = borrowed.Child( "SubMaterials" )?.Children.FirstOrDefault() ?? borrowed;
+				}
+			}
+			return root;
 		} );
 	}
 
@@ -643,8 +809,10 @@ public sealed class GameMount : BaseGameMount
 			var root = MaterialFile( mtl );
 			var node = root;
 			var subs = root?.Child( "SubMaterials" );
+			// A part numbered past the end of the material's list is drawn by the game with its stand-in material,
+			// not with the last one listed, which is often a collision stand-in.
 			if ( subs is not null && subs.Children.Count > 0 )
-				node = subs.Children[Math.Clamp( subMaterial, 0, subs.Children.Count - 1 )];
+				node = subMaterial < subs.Children.Count ? subs.Children[Math.Max( subMaterial, 0 )] : null;
 
 			if ( node is not null ) material = CreateMaterial( node, key );
 		}
@@ -966,7 +1134,7 @@ public sealed class GameMount : BaseGameMount
 		} );
 	}
 
-	readonly System.Collections.Concurrent.ConcurrentDictionary<string, Vector3?> _subsetMiddles = new();
+	readonly System.Collections.Concurrent.ConcurrentDictionary<string, Vector3[]> _subsetPoints = new();
 
 	/// <summary>
 	/// The middle of what a model draws with one of its named sub materials, in the mount's model space; null when
@@ -974,8 +1142,18 @@ public sealed class GameMount : BaseGameMount
 	/// </summary>
 	public Vector3? SubsetMiddle( string model, string subMaterial )
 	{
+		var points = SubsetPoints( model, subMaterial );
+		if ( points is not { Length: > 0 } ) return null;
+		var sum = Vector3.Zero;
+		foreach ( var point in points ) sum += point;
+		return sum / points.Length;
+	}
+
+	/// <summary>The points of what a model draws with one of its named sub materials, in the mount's model space; null when it has none.</summary>
+	public Vector3[] SubsetPoints( string model, string subMaterial )
+	{
 		if ( string.IsNullOrEmpty( model ) ) return null;
-		return _subsetMiddles.GetOrAdd( $"{model}#{subMaterial}", _ =>
+		return _subsetPoints.GetOrAdd( $"{model}#{subMaterial}", _ =>
 		{
 			try
 			{
@@ -986,19 +1164,40 @@ public sealed class GameMount : BaseGameMount
 				var data = ReadFile( file );
 				if ( data is null ) return null;
 				var cgf = new CgfFile( data );
-				var sum = Vector3.Zero;
-				int count = 0;
+				var found = new List<Vector3>();
 				foreach ( var part in cgf.Parts )
 					foreach ( var subset in part.Subsets )
 					{
 						if ( !string.Equals( SubMaterialName( file, cgf.MaterialName, subset.MaterialId ), subMaterial, StringComparison.OrdinalIgnoreCase ) ) continue;
 						for ( int i = subset.FirstIndex; i < subset.FirstIndex + subset.IndexCount && i < part.Indices.Length; i++ )
-						{
-							sum += ToScene( part.Positions[part.Indices[i]] );
-							count++;
-						}
+							found.Add( ToScene( part.Positions[part.Indices[i]] ) );
 					}
-				return count > 0 ? sum / count : null;
+				return found.Count > 0 ? found.ToArray() : null;
+			}
+			catch ( Exception )
+			{
+				return null;
+			}
+		} );
+	}
+
+	readonly System.Collections.Concurrent.ConcurrentDictionary<string, Vector3[]> _modelPoints = new();
+
+	/// <summary>Every point of a model's mesh as the game's file has it, in the mount's model space; null when unreadable.</summary>
+	public Vector3[] ModelPoints( string model )
+	{
+		if ( string.IsNullOrEmpty( model ) ) return null;
+		return _modelPoints.GetOrAdd( model, _ =>
+		{
+			try
+			{
+				string file = model;
+				int scheme = file.IndexOf( "://", StringComparison.Ordinal );
+				if ( scheme >= 0 ) file = file[( file.IndexOf( '/', scheme + 3 ) + 1 )..];
+				file = System.IO.Path.ChangeExtension( file, ".cgf" );
+				var data = ReadFile( file );
+				if ( data is null ) return null;
+				return new CgfFile( data ).Parts.SelectMany( x => x.Positions ).Select( ToScene ).ToArray();
 			}
 			catch ( Exception )
 			{
@@ -1350,7 +1549,9 @@ public sealed class GameMount : BaseGameMount
 			lock ( _createLock )
 			{
 				_fallback ??= Material.Create( AssetPath( "materials/fallback" ), "shaders/complex.shader" );
-				_fallback.Set( "Color", Texture.White );
+				// The game's own stand-in for a material it can't find is a plain mid grey, which sits quietly among
+				// textured surfaces where white would glare.
+				_fallback.Set( "Color", Grey( 128 ) );
 				SetSurfaceDefaults( _fallback, null );
 			}
 
@@ -1597,6 +1798,161 @@ public sealed class GameMount : BaseGameMount
 	/// A hologram as the game's Hologram shader draws it: light added at its rim in its edge colour, broken up by the
 	/// engine's interference picture, with the material's own values.
 	/// </summary>
+	Texture _noiseTiles;
+
+	/// <summary>
+	/// The engine's volume of noise (shaders/engineassets/textures/noise3d.dds: 128 texels each way, one channel) laid out
+	/// flat for a material, which takes no volumes: 16 tiles across and 8 down, one to a slice, each with a one-texel
+	/// border copied from its far side so that reading across its edge wraps as the volume does.
+	/// </summary>
+	/// <summary>
+	/// The material a lamp names (its Material attribute), the file's own root or its first sub material, or null.
+	/// </summary>
+	public XmlNode LampMaterial( string mtl )
+	{
+		if ( string.IsNullOrWhiteSpace( mtl ) ) return null;
+		string path = PakFile.Normalize( mtl );
+		if ( !path.EndsWith( ".mtl" ) ) path += ".mtl";
+		var root = MaterialFile( path );
+		if ( root is null ) return null;
+		if ( !string.IsNullOrEmpty( root.Get( "Shader" ) ) ) return root;
+		return root.Child( "SubMaterials" )?.Children.FirstOrDefault( x => !string.IsNullOrEmpty( x.Get( "Shader" ) ) );
+	}
+
+	/// <summary>One of the game's pictures named as the editor names it (.tif), read from its .dds.</summary>
+	public Texture LampPicture( string file )
+	{
+		if ( string.IsNullOrWhiteSpace( file ) ) return null;
+		return LoadTexture( Path.ChangeExtension( PakFile.Normalize( file ), ".dds" ), false );
+	}
+
+	/// <summary>
+	/// The shaft of light of one projecting lamp, as the game's LightBeam shader draws it; the lamp's own place, aim,
+	/// cone, reach and colour are set on it by the level.
+	/// </summary>
+	public Material CreateLampBeam( string key, Texture projector, bool noisy )
+	{
+		var noise = noisy ? NoiseTiles() : null;
+		lock ( _createLock )
+		{
+			var beam = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/light_beam.shader" );
+			beam.SetFeature( "Glow", 1 );
+			beam.Set( "Glow", true );
+			beam.SetFeature( "BothSides", 1 );
+			beam.Set( "BothSides", true );
+			beam.Set( "Projector", projector ?? Texture.White );
+			beam.Set( "Noise", noise ?? Texture.White );
+			beam.Set( "Noisy", noise is null ? 0f : 1f );
+			return beam;
+		}
+	}
+
+	/// <summary>
+	/// The glow round one lamp, as the game's LightFlares shader draws it, with the flare material's picture; the
+	/// lamp's colour and size are set on it by the level.
+	/// </summary>
+	public Material CreateLampFlare( XmlNode node, string key )
+	{
+		var picture = MapOf( node, "Diffuse", false );
+		lock ( _createLock )
+		{
+			var flare = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/light_flare.shader" );
+			flare.SetFeature( "Glow", 1 );
+			flare.Set( "Glow", true );
+			flare.Set( "Color", picture ?? Texture.White );
+			return flare;
+		}
+	}
+
+	/// <summary>A colour as the game's files write it ("r,g,b", 0 to 1).</summary>
+	public static Color ColorOf( string text ) => ParseColor( text );
+
+	Texture NoiseTiles()
+	{
+		if ( _noiseTiles is not null ) return _noiseTiles;
+		var data = ReadFile( "shaders/engineassets/textures/noise3d.dds" );
+		const int size = 128, tile = 130, across = 16, down = 8;
+		if ( data is null || data.Length < 128 + size * size * size ) return null;
+		int width = across * tile, height = down * tile;
+		var pixels = new byte[width * height * 4];
+		for ( int slice = 0; slice < size; slice++ )
+		{
+			int left = ( slice % across ) * tile, top = ( slice / across ) * tile;
+			for ( int y = 0; y < tile; y++ )
+			{
+				int sy = ( y - 1 + size ) % size;
+				for ( int x = 0; x < tile; x++ )
+				{
+					int sx = ( x - 1 + size ) % size;
+					byte value = data[128 + ( slice * size + sy ) * size + sx];
+					int at = ( ( top + y ) * width + left + x ) * 4;
+					pixels[at] = pixels[at + 1] = pixels[at + 2] = value;
+					pixels[at + 3] = 255;
+				}
+			}
+		}
+		_noiseTiles = Texture.Create( width, height, ImageFormat.RGBA8888 ).WithName( AssetPath( "noise3d_tiles" ) ).WithData( pixels ).Finish();
+		return _noiseTiles;
+	}
+
+	/// <summary>
+	/// The shell of cloud round the alien sphere, as the game's Fx_OuterSphere shader draws it, with the engine's volume of
+	/// noise and the game's outer_sphere ramps.
+	/// </summary>
+	Material CreateOuterSphere( XmlNode node, string key )
+	{
+		var says = node.Child( "PublicParams" );
+		var ramps = LoadTexture( "textures/defaults/outer_sphere.dds", false );
+		if ( ramps is null ) return null;
+		float Say( string name, float fallback ) => says?.GetFloat( name, fallback ) ?? fallback;
+		Vector3 Linear( string text, string fallback ) { var c = ParseColor( text ?? fallback ); return new( c.r, c.g, c.b ); }
+		lock ( _createLock )
+		{
+			var noise = NoiseTiles();
+			if ( noise is null ) return null;
+			var shell = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/outer_sphere.shader" );
+			shell.SetFeature( "Thins", 1 );
+			shell.Set( "Thins", true );
+			shell.Set( "Noise", noise );
+			shell.Set( "Ramps", ramps );
+			shell.Set( "MaterialColor", Linear( node.Get( "Diffuse" ), "1,1,1" ) );
+			shell.Set( "PuffBeginColor", Linear( says?.Get( "SmookePuffBeginColor" ), "0.22,0.27,0.29" ) );
+			shell.Set( "PuffEndColor", Linear( says?.Get( "SmookePuffEndColor" ), "0.86,0.89,0.91" ) );
+			shell.Set( "GroundColor", Linear( says?.Get( "GroundColor" ), "0.62,0.65,0.64" ) );
+			shell.Set( "OffsetBump", Say( "OffsetBump", 0.5f ) );
+			shell.Set( "SurfaceThickness", Say( "SurfaceThickness", 50f ) );
+			shell.Set( "PuffBias", Say( "SmookePuffBias", 1.25f ) );
+			shell.Set( "PuffPow", Say( "SmookePuffPow", 1f ) );
+			shell.Set( "FinalMultiplier", Say( "FinalMultiplier", 1f ) );
+			shell.Set( "SunScattering", Say( "SunScattering", 32f ) );
+			shell.Set( "SunMultiplier", Say( "SunMultiplier", 1f ) );
+			shell.Set( "Tiling", Say( "Tilling", 1.5f ) );
+			shell.Set( "SpeedMultiplier", Say( "SpeedMultiplier", 1f ) );
+			return shell;
+		}
+	}
+
+	/// <summary>
+	/// A body of liquid, as the game's Liquid shader draws it: the scene behind fogged to the liquid's colour by how much
+	/// of the liquid lies in front of it.
+	/// </summary>
+	Material CreateLiquid( XmlNode node, string key )
+	{
+		var says = node.Child( "PublicParams" );
+		float Say( string name, float fallback ) => says?.GetFloat( name, fallback ) ?? fallback;
+		lock ( _createLock )
+		{
+			var liquid = Material.Create( AssetPath( "materials/" + key ), "shaders/crytek/liquid.shader" );
+			liquid.SetFeature( "Clear", 1 );
+			liquid.Set( "Clear", true );
+			var c = ParseColor( says?.Get( "LiquidColor" ) ?? "0.1,0.2,0.38" );
+			liquid.Set( "LiquidColor", new Vector3( c.r, c.g, c.b ) );
+			liquid.Set( "FogDensity", Say( "FogDensity", 0.25f ) );
+			liquid.Set( "HdrDynamic", Say( "HDRDynamic", 0f ) );
+			return liquid;
+		}
+	}
+
 	Material CreateHologram( XmlNode node, string key )
 	{
 		var says = node.Child( "PublicParams" );
@@ -1650,13 +2006,16 @@ public sealed class GameMount : BaseGameMount
 		if ( string.IsNullOrEmpty( movie ) ) return null;
 		string name = PakFile.Normalize( movie );
 		if ( !name.EndsWith( ".gfx", StringComparison.Ordinal ) && !name.EndsWith( ".swf", StringComparison.Ordinal ) ) return null;
-		string stem = name[..^4] + "_i";
+		// The pictures a movie carries are kept beside it, named after it: "movie_i12.dds" or "movie_texture_1.dds".
+		string stem = name[..^4] + "_";
 
 		string best = null;
 		long most = 0;
 		foreach ( var file in _files.Keys )
 		{
 			if ( !file.StartsWith( stem, StringComparison.Ordinal ) ) continue;
+			string after = file[stem.Length..];
+			if ( !( after.StartsWith( "i" ) && after.Length > 1 && char.IsDigit( after[1] ) ) && !after.StartsWith( "texture_" ) ) continue;
 			string picture = file.EndsWith( ".dds.0", StringComparison.Ordinal ) ? file[..^2] : file.EndsWith( ".dds", StringComparison.Ordinal ) ? file : null;
 			if ( picture is null ) continue;
 			var head = ReadFile( file );
@@ -1734,13 +2093,25 @@ public sealed class GameMount : BaseGameMount
 		if ( shader.Equals( "Scopes", StringComparison.OrdinalIgnoreCase ) ) return CreateSightGlass( node, key );
 		if ( shader.Equals( "Specialeffects", StringComparison.OrdinalIgnoreCase ) ) return CreateLens( node, key );
 		// Parts flagged as never drawn or as stand-ins for collision are left out whatever shader they name.
+		// The collision flag alone does not hide a part the game draws: a few textured materials carry it too
+		// (the alien docking anchors), and the game shows them. A stand-in has no picture of its own.
 		int drawFlags = node.GetInt( "MtlFlags", 0 );
-		if ( ( drawFlags & 0x400 ) != 0 || ( drawFlags & 0x2000 ) != 0 ) return null;
+		bool pictured = node.Child( "Textures" )?.ChildrenNamed( "Texture" ).Any( x => x.Get( "Map", "" ) == "Diffuse" && !string.IsNullOrEmpty( x.Get( "File" ) ) ) == true;
+		if ( ( drawFlags & 0x400 ) != 0 || ( ( drawFlags & 0x2000 ) != 0 && !pictured ) ) return null;
+		// So are parts whose surface is the game's "never drawn" one, and pictureless collision stand-ins left unflagged
+		// (the carrier's "collision_deck", the "nodraw" strips of its floors).
+		if ( node.Get( "SurfaceType", "" ).Equals( "mat_nodraw", StringComparison.OrdinalIgnoreCase ) ) return null;
+		if ( !pictured && node.Get( "Name", "" ).StartsWith( "collision", StringComparison.OrdinalIgnoreCase ) ) return null;
 		if ( shader.Equals( "TemplBeamProc", StringComparison.OrdinalIgnoreCase ) ) return CreateBeam( node, key );
-		if ( shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase ) && CreateGlass( node, key ) is { } clear ) return clear;
+		// A weapon sight's glass is looked through from inside the sight's tube, where what lies behind it on the screen
+		// is the tube itself: it stays a plain see-through sheet, as it was, rather than one that shows what is behind.
+		bool sightGlass = key.Contains( "/weapons/attachments/", StringComparison.OrdinalIgnoreCase );
+		if ( shader.Equals( "Glass", StringComparison.OrdinalIgnoreCase ) && !sightGlass && CreateGlass( node, key ) is { } clear ) return clear;
 		if ( shader.Equals( "Monitor", StringComparison.OrdinalIgnoreCase ) && CreateMonitor( node, key ) is { } monitor ) return monitor;
 		if ( shader.Equals( "Hologram", StringComparison.OrdinalIgnoreCase ) && CreateHologram( node, key ) is { } hologram ) return hologram;
 		if ( shader.Equals( "Ice", StringComparison.OrdinalIgnoreCase ) && CreateIce( node, key ) is { } frozen ) return frozen;
+		if ( shader.Equals( "Fx_outersphere", StringComparison.OrdinalIgnoreCase ) && CreateOuterSphere( node, key ) is { } shell ) return shell;
+		if ( shader.Equals( "Liquid", StringComparison.OrdinalIgnoreCase ) && CreateLiquid( node, key ) is { } liquid ) return liquid;
 
 		// Light beams are planes the game lights up with a shader of its own; drawn plainly they are white slabs.
 		string materialName = node.Get( "Name", "" );
@@ -1797,6 +2168,10 @@ public sealed class GameMount : BaseGameMount
 		}
 
 		var color = diffuse is null ? null : LoadTexture( diffuse, false );
+
+		// A screen showing a Flash movie: its picture stands for it, as on the game's monitors.
+		if ( color is null && ( named.EndsWith( ".gfx", StringComparison.OrdinalIgnoreCase ) || named.EndsWith( ".swf", StringComparison.OrdinalIgnoreCase ) ) )
+			color = MoviePicture( node );
 
 		// Some materials keep what is solid and what is see-through in a picture apart from their colours.
 		bool cutout = false;
@@ -2039,6 +2414,10 @@ public sealed class GameMount : BaseGameMount
 				}
 
 				float lit = node.GetFloat( "GlowAmount", 0f );
+				// A weapon's part glows only where its picture's fourth channel says (its options ask for that by
+				// %ALPHAGLOW); a glow amount on a part that does not ask for it lights nothing of the part as a whole,
+				// and lit all over the part would stand out pale against the weapon it is fitted to.
+				if ( !glowByFourth && key.Contains( "/weapons/", StringComparison.OrdinalIgnoreCase ) ) lit = 0f;
 				if ( lit >= 0.05f ) material.Set( "GlowStrength", 0.6f + Math.Clamp( lit, 0f, 1f ) * 1.4f );
 
 				// A picture whose fourth channel marks the glowing parts glows only there; one whose fourth channel

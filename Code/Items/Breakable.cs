@@ -101,7 +101,7 @@ public sealed class Breakable : Component, Component.IDamageable
 			_burning = true;
 			_litBy = damage.Attacker;
 			_goesOff = Fuse * Random.Shared.Float( 0.7f, 1f );
-			if ( !string.IsNullOrEmpty( BurnEffect ) ) Burn( GameObject, BurnEffect, _goesOff.Relative );
+			if ( !string.IsNullOrEmpty( BurnEffect ) ) Burn( GameObject, BurnEffect, _goesOff.Relative, FlamePoint( damage.Position ) );
 			return;
 		}
 
@@ -118,11 +118,29 @@ public sealed class Breakable : Component, Component.IDamageable
 	TimeUntil _goesOff;
 	GameObject _litBy;
 
+	/// <summary>
+	/// Where the fire comes out: at the hole the shot made, a little out from the shell so the flame isn't inside the
+	/// model, or, with no hole, at the middle of its top. The object's own origin can lie anywhere: at its foot, to one
+	/// side, even behind it, so its drawn bounds are what count.
+	/// </summary>
+	Vector3 FlamePoint( Vector3 hit )
+	{
+		var bounds = GameObject.GetBounds();
+		var middle = bounds.Center;
+		if ( hit != default && bounds.Grow( 8f ).Contains( hit ) )
+		{
+			var outward = ( hit - middle ).WithZ( 0f );
+			if ( outward.LengthSquared < 1f ) outward = Vector3.Up;
+			return bounds.ClosestPoint( hit ) + outward.Normal * 3f;
+		}
+		return middle.WithZ( bounds.Maxs.z + 2f );
+	}
+
 	[Rpc.Broadcast]
-	static void Burn( GameObject burning, string effect, float seconds )
+	static void Burn( GameObject burning, string effect, float seconds, Vector3 at )
 	{
 		if ( !burning.IsValid() || Application.IsDedicatedServer ) return;
-		EffectPlayer.Play( effect, burning.WorldPosition + Vector3.Up * 30f, Rotation.LookAt( Vector3.Up ), burning, false, seconds + 1f, 1f, seconds + 1f );
+		EffectPlayer.Play( effect, at, Rotation.LookAt( Vector3.Up ), burning, false, seconds + 1f, 1f, seconds + 1f );
 	}
 
 	protected override void OnFixedUpdate()
@@ -139,7 +157,8 @@ public sealed class Breakable : Component, Component.IDamageable
 
 		if ( Explosive )
 		{
-			var centre = WorldPosition + Vector3.Up * 20f;
+			// The blast comes from the middle of what was drawn, not from the object's origin, which may lie elsewhere.
+			var centre = GameObject.GetBounds().Center;
 			GameObject.Enabled = false;
 			Weapons.MountedRocket.Detonate( Scene, centre, Vector3.Up, BlastRadius, BlastDamage, attacker, null,
 				BlastEffect, $"mount://{GameMount.MountIdent}/sounds/physics/physics_explosions_missiles/missile_explo_close_01.vsnd" );

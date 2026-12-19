@@ -172,8 +172,29 @@ public sealed class PakFile : IDisposable
 		return entry.Method switch
 		{
 			0 => raw,
-			8 => Inflate.Decompress( raw, 0, raw.Length, entry.Size ),
+			8 => Inflated( raw, entry.Size ),
 			_ => throw new InvalidDataException( $"Unsupported zip method {entry.Method} for {entry.Name}" )
 		};
+	}
+
+	/// <summary>
+	/// A deflated entry at the size the archive gives. A few of the game's entries unpack to a handful of bytes more
+	/// than that size (two ground pictures among them); the game reads only the size given, and so does this.
+	/// </summary>
+	static byte[] Inflated( byte[] raw, int size )
+	{
+		try
+		{
+			return Inflate.Decompress( raw, 0, raw.Length, size );
+		}
+		catch ( InvalidDataException )
+		{
+			var longer = Inflate.DecompressUpTo( raw, 0, raw.Length, size + 65536 );
+			if ( longer.Length < size ) throw;
+			if ( longer.Length == size ) return longer;
+			var cut = new byte[size];
+			Buffer.BlockCopy( longer, 0, cut, 0, size );
+			return cut;
+		}
 	}
 }

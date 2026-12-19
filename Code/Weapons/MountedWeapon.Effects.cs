@@ -140,7 +140,11 @@ public sealed partial class MountedWeapon
 	void PlayImpact( in ShotEffect shot )
 	{
 		// A shotgun's pellets land together; one puff per moment is plenty.
-		if ( !shot.Hit || _sinceImpact < 0.03f ) return;
+		if ( _sinceImpact < 0.03f ) return;
+
+		// A round that crosses the sea's surface on its way splashes there: the water itself is not solid to a trace.
+		if ( SplashOnWater( shot ) ) { _sinceImpact = 0; return; }
+		if ( !shot.Hit ) return;
 		_sinceImpact = 0;
 
 		string surface = shot.Surface?.ResourceName?.ToLowerInvariant() ?? "";
@@ -159,6 +163,36 @@ public sealed partial class MountedWeapon
 		var away = Rotation.LookAt( shot.Normal );
 		if ( EffectPlayer.Play( found, shot.HitPosition + shot.Normal, away, null, false, 3f ) is null && kind != "default" )
 			EffectPlayer.Play( "bullet.hit_default.a", shot.HitPosition + shot.Normal, away, null, false, 3f );
+	}
+
+	/// <summary>
+	/// Where the shot's line first goes down through a water surface, the game's water hit is played there,
+	/// as its own table of hits says for this round. True when it did.
+	/// </summary>
+	bool SplashOnWater( in ShotEffect shot )
+	{
+		var from = Owner.IsValid() ? Owner.EyePosition : shot.Origin ?? WorldPosition;
+		var to = shot.HitPosition;
+		if ( !shot.Hit && Owner.IsValid() ) to = from + Owner.EyeAngles.Forward * 40000f;
+
+		foreach ( var water in Scene.GetAllComponents<WaterBody>() )
+		{
+			float level = water.WorldPosition.z;
+			if ( from.z <= level || to.z >= level ) continue;
+
+			var at = Vector3.Lerp( from, to, ( from.z - level ) / ( from.z - to.z ) );
+			if ( !water.Ocean )
+			{
+				var local = water.WorldTransform.PointToLocal( at );
+				if ( MathF.Abs( local.x ) > water.Size.x * 0.5f || MathF.Abs( local.y ) > water.Size.y * 0.5f ) continue;
+			}
+
+			if ( !Effects.MaterialEffects.PlayHit( string.IsNullOrEmpty( Ammo ) ? "bullet" : Ammo, "mat_water", at, Vector3.Up, null ) )
+				EffectPlayer.Play( "bullet.hit_water.a", at, Rotation.LookAt( Vector3.Up ), null, false, 3f );
+			return true;
+		}
+
+		return false;
 	}
 
 	/// <summary>Where on the weapon an effect starts: the named bone of the view model, or the weapon in the hand.</summary>

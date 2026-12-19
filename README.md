@@ -16,8 +16,8 @@ What the Crytek mount supports so far:
 | --- | --- | --- | --- |
 | Crysis Remastered (Crysis 1) | 1715130 | **Supported** (work in progress) | Models, textures, sounds and music; the eleven hand-held weapons with their accessories and scopes; soldiers and animals; vehicles; props; the nanosuit with its HUD, mode ring and effects; all eleven single-player levels as maps, with their own pictures in the map picker, weather particles and colour filters |
 | Crysis Warhead | 17330 | Not supported yet | Planned |
-| Crysis 2 Remastered | 1715140 | Not supported yet | Planned |
-| Crysis 3 Remastered | 1715150 | Not supported yet | Planned |
+| Crysis 2 Remastered | 2096600 | Not supported yet | Planned |
+| Crysis 3 Remastered | 2096610 | Not supported yet | Planned |
 
 Only games installed through Steam on the same machine can be read.
 

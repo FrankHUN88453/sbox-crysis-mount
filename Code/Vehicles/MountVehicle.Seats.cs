@@ -29,6 +29,12 @@ public sealed partial class MountVehicle : Component.IPressable
 		public WeaponDefinition Gun;
 		public bool GunRead;
 		public TimeSince SinceShot = 10f;
+		/// <summary>What the gunner's sight is on, in the world.</summary>
+		public Vector3 Goal;
+		/// <summary>The firing loop sounding while the gun keeps firing, and when the last shot was heard.</summary>
+		public SoundHandle Loop;
+		public RealTimeSince SinceHeard = 10f;
+		public int Heard;
 		public bool WasPulling;
 		/// <summary>A gun fixed to the vehicle, firing along its nose.</summary>
 		public bool Fixed;
@@ -145,7 +151,8 @@ public sealed partial class MountVehicle : Component.IPressable
 	IPressable.Tooltip? IPressable.GetTooltip( IPressable.Event e )
 	{
 		var player = PlayerOf( e.Source );
-		if ( SeatOf( player ) is not null ) return new IPressable.Tooltip( "Get out", "logout", "" );
+		// Sitting inside, the way out is told in the corner of the screen rather than across the middle of the view.
+		if ( SeatOf( player ) is not null ) return null;
 
 		var seat = player.IsValid() ? FreeSeatNear( player.WorldPosition ) : null;
 		if ( !seat.IsValid() ) return null;
@@ -295,7 +302,11 @@ public sealed partial class MountVehicle : Component.IPressable
 	void UpdateTurret()
 	{
 		if ( _shotLight.IsValid() && _sinceLight > 0.05f ) _shotLight.Enabled = false;
-		foreach ( var turret in _turrets ) UpdateTurret( turret );
+		foreach ( var turret in _turrets )
+		{
+			UpdateTurret( turret );
+			QuietTurret( turret );
+		}
 
 		// Only where the eye is follows the gun; which way one looks stays one's own.
 		foreach ( var (eye, on, offset) in _carriedEyes )
@@ -307,14 +318,7 @@ public sealed partial class MountVehicle : Component.IPressable
 		if ( !turret.Turn.IsValid() || !turret.Tip.IsValid() ) return;
 
 		var gunner = turret.Chair.IsValid() ? turret.Chair.GetOccupant() : null;
-		if ( gunner.IsValid() && !turret.Fixed )
-		{
-			// The mount swings and the gun tips to where the gunner looks, as fast and as far as each can go.
-			var want = ( turret.Turn.Parent.WorldRotation.Inverse * gunner.EyeAngles.ToRotation() ).Angles();
-			float step = Math.Clamp( Time.Delta * ( turret.Chair == Seat ? 5f : 14f ), 0f, 1f );
-			turret.Turn.LocalRotation = Rotation.Slerp( turret.Turn.LocalRotation, Rotation.FromYaw( want.yaw ), step );
-			turret.Tip.LocalRotation = Rotation.Slerp( turret.Tip.LocalRotation, Rotation.FromPitch( Math.Clamp( want.pitch, -55f, 25f ) ), step );
-		}
+		if ( gunner.IsValid() && !turret.Fixed ) AimTurret( turret, gunner );
 
 		if ( Wrecked ) return;
 
@@ -347,7 +351,7 @@ public sealed partial class MountVehicle : Component.IPressable
 		if ( shells )
 		{
 			Shell( gun.Name, from, way, shooter );
-			ShotEffects( turret.Key, from, from + way * 400f, -way, false );
+			ShotEffects( turret.Key, from, from + way * 400f, -way, false, "", null );
 			if ( _body.IsValid() ) _body.ApplyImpulseAt( from, -way * _body.Mass * 30f );
 			return;
 		}
@@ -366,7 +370,67 @@ public sealed partial class MountVehicle : Component.IPressable
 			if ( hit.Body.IsValid() ) hit.Body.ApplyImpulseAt( hit.HitPosition, way * harm * 60f );
 		}
 
-		ShotEffects( turret.Key, from, hit.Hit ? hit.HitPosition : from + way * 12000f, hit.Hit ? hit.Normal : -way, hit.Hit );
+		ShotEffects( turret.Key, from, hit.Hit ? hit.HitPosition : from + way * 12000f, hit.Hit ? hit.Normal : -way, hit.Hit,
+			hit.Hit ? hit.Surface?.ResourceName ?? "" : "", hit.Hit ? hit.GameObject : null );
+	}
+
+	/// <summary>
+	/// Where the gunner's sight lies: what is under the middle of their view, or far off along it. Whoever sits here
+	/// on this machine looks through the camera, wherever it is held; anyone else from the seat's own eye.
+	/// </summary>
+	Vector3 AimGoal( Turret turret, PlayerController gunner )
+	{
+		Vector3 from;
+		Rotation look;
+		var camera = Scene.Camera;
+		if ( !gunner.IsProxy && turret.Chair == _mySeat && camera.IsValid() )
+		{
+			from = camera.WorldPosition;
+			look = camera.WorldRotation;
+		}
+		else
+		{
+			var eye = turret.Chair.IsValid() ? turret.Chair.EyePosition : null;
+			from = eye.IsValid() ? eye.WorldPosition : turret.Tip.WorldPosition;
+			look = gunner.EyeAngles.ToRotation();
+		}
+
+		float reach = 600f * GameMount.Scale;
+		var hit = Scene.Trace.Ray( from, from + look.Forward * reach )
+			.IgnoreGameObjectHierarchy( GameObject )
+			.IgnoreGameObjectHierarchy( gunner.GameObject )
+			.WithoutTags( "trigger", "viewmodel", "effect" )
+			.Run();
+
+		// Nothing closer than the barrel's own end is aimed at: the gun would only turn on itself.
+		var goal = hit.Hit ? hit.HitPosition : from + look.Forward * reach;
+		if ( ( goal - turret.Tip.WorldPosition ).Length < 80f ) goal = from + look.Forward * reach;
+		return goal;
+	}
+
+	/// <summary>
+	/// The game's RotateTurret: the mount swings and the gun tips until the gun points at what the gunner's sight is on,
+	/// no faster than the seat's speeds and no further than its limits allow.
+	/// </summary>
+	void AimTurret( Turret turret, PlayerController gunner )
+	{
+		var place = turret.Place;
+		turret.Goal = AimGoal( turret, gunner );
+		var parent = turret.Turn.Parent.IsValid() ? turret.Turn.Parent.WorldRotation : WorldRotation;
+		var toward = parent.Inverse * ( turret.Goal - turret.Tip.WorldPosition );
+		if ( toward.LengthSquared < 1f ) return;
+		var want = Rotation.LookAt( toward ).Angles();
+
+		float yaw = want.yaw;
+		if ( place.SwingLimits is { } limits ) yaw = Math.Clamp( yaw, limits.Left, limits.Right );
+		float pitch = Math.Clamp( want.pitch, place.TipUp, place.TipDown );
+
+		float nowYaw = turret.Turn.LocalRotation.Angles().yaw;
+		float nowPitch = turret.Tip.LocalRotation.Angles().pitch;
+		float swing = Math.Clamp( ( ( ( yaw - nowYaw ) % 360f + 540f ) % 360f - 180f ), -place.SwingSpeed * Time.Delta, place.SwingSpeed * Time.Delta );
+		float tip = Math.Clamp( pitch - nowPitch, -place.TipSpeed * Time.Delta, place.TipSpeed * Time.Delta );
+		turret.Turn.LocalRotation = Rotation.FromYaw( nowYaw + swing );
+		turret.Tip.LocalRotation = Rotation.FromPitch( nowPitch + tip );
 	}
 
 	/// <summary>The end of the barrel: the far end of the part that tips, along the way it points.</summary>
@@ -419,26 +483,24 @@ public sealed partial class MountVehicle : Component.IPressable
 		go.NetworkSpawn();
 	}
 
-	/// <summary>What everyone sees and hears of a shot: the report, the flash at the gun and the puff where it lands.</summary>
+	/// <summary>
+	/// What everyone sees and hears of a shot, as the gun's own script says: its report (the firing loop while it keeps
+	/// firing, the tail when it stops; the gunner hears the near takes, everyone else the far ones), the flame on the
+	/// gun, the glowing round and what the game's table of hits shows where it lands.
+	/// </summary>
 	[Rpc.Broadcast]
-	void ShotEffects( string mountPart, Vector3 from, Vector3 to, Vector3 normal, bool landed )
+	void ShotEffects( string mountPart, Vector3 from, Vector3 to, Vector3 normal, bool landed, string surface, GameObject struck )
 	{
 		if ( Application.IsDedicatedServer ) return;
 
 		var turret = _turrets.FirstOrDefault( x => x.Key == mountPart ) ?? _turrets.FirstOrDefault();
 		var gun = turret is null ? null : GunOf( turret );
-		if ( gun?.FireSounds is { Count: > 0 } reports )
-		{
-			var file = SoundFile.Load( reports[Random.Shared.Next( reports.Count )] );
-			if ( file is not null && file.IsValid() )
-			{
-				var handle = Sound.PlayFile( file, 1f, Random.Shared.Float( 0.97f, 1.03f ) );
-				if ( handle.IsValid() ) handle.Position = from;
-			}
-		}
+		if ( turret is not null ) ShotSound( turret, gun, from );
 
-		if ( !string.IsNullOrEmpty( gun?.MuzzleEffect ) && turret?.Tip is { } tip && tip.IsValid() )
-			EffectPlayer.Play( gun.MuzzleEffect, from, tip.WorldRotation, null, false, 1.5f );
+		var tip = turret?.Tip;
+		string flame = !string.IsNullOrEmpty( gun?.WorldMuzzleEffect ) ? gun.WorldMuzzleEffect : gun?.MuzzleEffect;
+		if ( !string.IsNullOrEmpty( flame ) && tip.IsValid() )
+			EffectPlayer.Play( flame, from, tip.WorldRotation, tip, false, 1.5f );
 
 		if ( !_shotLight.IsValid() )
 		{
@@ -455,11 +517,98 @@ public sealed partial class MountVehicle : Component.IPressable
 		_shotLight.Enabled = true;
 		_sinceLight = 0f;
 
-		if ( landed ) EffectPlayer.Play( "bullet.hit_default.a", to + normal, Rotation.LookAt( normal ), null, false, 3f );
+		// The glowing round, on as many shots as the script says.
+		if ( turret is not null && !string.IsNullOrEmpty( gun?.TracerEffect ) && turret.Heard % Math.Max( gun.TracerEvery, 1 ) == 0 )
+			TracerRound.Fire( gun.TracerEffect, from, to, gun.TracerSpeed * GameMount.Scale );
+
+		string ammo = string.IsNullOrEmpty( gun?.AmmoType ) ? "bullet" : gun.AmmoType;
+		if ( SplashOnWater( ammo, from, to ) ) return;
+		if ( !landed ) return;
+		if ( !Effects.MaterialEffects.PlayHit( ammo, surface?.ToLowerInvariant() ?? "", to, normal, struck ) )
+			EffectPlayer.Play( "bullet.hit_default.a", to + normal, Rotation.LookAt( normal ), null, false, 3f );
+	}
+
+	/// <summary>The report of one shot: the firing loop kept going where the gun has one, else the single shot.</summary>
+	void ShotSound( Turret turret, WeaponDefinition gun, Vector3 from )
+	{
+		turret.Heard++;
+		turret.SinceHeard = 0f;
+		var mount = GameMount.Current;
+		if ( mount is null || gun is null ) return;
+
+		bool own = turret.Chair.IsValid() && turret.Chair.GetOccupant() is { } gunner && gunner.IsValid() && !gunner.IsProxy;
+		string loop = own && !string.IsNullOrEmpty( gun.LoopEvent ) ? gun.LoopEvent : gun.LoopEventOutside;
+		if ( !string.IsNullOrEmpty( loop ) && mount.EventSamples( loop ) is { Length: > 0 } loops )
+		{
+			// The first take of an event is the nearest; a recording not made to go round is begun again when it ends.
+			if ( !turret.Loop.IsValid() || turret.Loop.IsStopped ) turret.Loop = PlayTurretSound( loops[0], from, turret.Tip );
+			return;
+		}
+
+		string shot = own && !string.IsNullOrEmpty( gun.ShotEvent ) ? gun.ShotEvent : gun.ShotEventOutside;
+		var takes = string.IsNullOrEmpty( shot ) ? null : mount.EventSamples( shot );
+		if ( takes is { Length: > 0 } ) PlayTurretSound( takes[Random.Shared.Next( Math.Min( takes.Length, 3 ) )], from, turret.Tip );
+		else if ( gun.FireSounds is { Count: > 0 } reports ) PlayTurretSound( reports[Random.Shared.Next( reports.Count )], from, turret.Tip );
+	}
+
+	/// <summary>Once the gun has stopped, its loop ends and the tail rings out.</summary>
+	void QuietTurret( Turret turret )
+	{
+		if ( !turret.Loop.IsValid() || turret.Loop.IsStopped ) return;
+		var gun = GunOf( turret );
+		float gap = 60f / Math.Clamp( gun?.RoundsPerMinute ?? 600f, 10f, 1200f );
+		if ( turret.SinceHeard < gap * 2.5f + 0.05f ) return;
+
+		turret.Loop.Stop( 0.05f );
+		turret.Loop = null;
+		var mount = GameMount.Current;
+		bool own = turret.Chair.IsValid() && turret.Chair.GetOccupant() is { } gunner && gunner.IsValid() && !gunner.IsProxy;
+		string tail = own && !string.IsNullOrEmpty( gun?.TailEvent ) ? gun.TailEvent : gun?.TailEventOutside;
+		if ( mount is not null && !string.IsNullOrEmpty( tail ) && mount.EventSamples( tail ) is { Length: > 0 } tails )
+			PlayTurretSound( tails[Random.Shared.Next( Math.Min( tails.Length, 5 ) )], turret.Tip.IsValid() ? turret.Tip.WorldPosition : WorldPosition, turret.Tip );
+	}
+
+	SoundHandle PlayTurretSound( string path, Vector3 at, GameObject on )
+	{
+		var file = SoundFile.Load( path );
+		if ( file is null || !file.IsValid() ) return null;
+		var handle = Sound.PlayFile( file, 1f, Random.Shared.Float( 0.98f, 1.02f ) );
+		if ( !handle.IsValid() ) return null;
+		handle.Position = at;
+		if ( on.IsValid() )
+		{
+			handle.Parent = on;
+			handle.FollowParent = true;
+		}
+		return handle;
+	}
+
+	/// <summary>Where a round's line goes down through the sea's surface, the game's water hit there. True when it did.</summary>
+	bool SplashOnWater( string ammo, Vector3 from, Vector3 to )
+	{
+		foreach ( var water in Scene.GetAllComponents<WaterBody>() )
+		{
+			float level = water.WorldPosition.z;
+			if ( from.z <= level || to.z >= level ) continue;
+
+			var at = Vector3.Lerp( from, to, ( from.z - level ) / ( from.z - to.z ) );
+			if ( !water.Ocean )
+			{
+				var local = water.WorldTransform.PointToLocal( at );
+				if ( MathF.Abs( local.x ) > water.Size.x * 0.5f || MathF.Abs( local.y ) > water.Size.y * 0.5f ) continue;
+			}
+
+			if ( !Effects.MaterialEffects.PlayHit( ammo, "mat_water", at, Vector3.Up, null ) )
+				EffectPlayer.Play( "bullet.hit_water.a", at, Rotation.LookAt( Vector3.Up ), null, false, 3f );
+			return true;
+		}
+
+		return false;
 	}
 
 	void RemoveTurretExtras()
 	{
+		foreach ( var turret in _turrets ) if ( turret.Loop.IsValid() ) turret.Loop.Stop( 0.05f );
 		if ( _shotLight.IsValid() ) _shotLight.Destroy();
 	}
 }

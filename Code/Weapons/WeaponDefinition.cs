@@ -180,11 +180,26 @@ public sealed class WeaponDefinition
 		definition.MuzzleBone = ( flash?.Get( "helper" ) ?? "" ).ToLowerInvariant();
 		definition.FlashRadius = flash?.GetFloat( "light_radius", 0f ) ?? 0f;
 
+		// The flame as others see it, on the gun in the world rather than in the hand.
+		var outside = ( first?.Child( "muzzleflash" ) ?? defaults?.Child( "muzzleflash" ) )?.Child( "thirdperson" );
+		definition.WorldMuzzleEffect = outside?.Get( "effect" ) ?? "";
+
+		// The glowing round some shots send out, and how fast it flies, in metres a second.
+		var tracer = first?.Child( "tracer" ) ?? defaults?.Child( "tracer" );
+		if ( tracer is not null )
+		{
+			var traced = Merge( tracer, null );
+			definition.TracerEffect = traced.GetValueOrDefault( "effect", "" );
+			definition.TracerSpeed = Number( traced, "speed", 350f );
+			definition.TracerEvery = Math.Max( 1, (int)Number( traced, "frequency", 1f ) );
+		}
+
 		var shells = ( first?.Child( "reject" ) ?? defaults?.Child( "reject" ) )?.Child( "firstperson" );
 		definition.ShellEffect = shells?.Get( "effect" ) ?? "";
 		definition.ShellBone = ( shells?.Get( "helper" ) ?? "" ).ToLowerInvariant();
 
 		FindSounds( mount, root, definition );
+		FindSoundEvents( root, definition );
 		FindAccessories( mount, root, definition );
 		FindSights( mount, root, definition );
 		FindProjectile( mount, fire, definition );
@@ -192,6 +207,38 @@ public sealed class WeaponDefinition
 	}
 
 	public string MuzzleEffect = "", MuzzleBone = "", ShellEffect = "", ShellBone = "";
+
+	/// <summary>The flame on the gun as seen from outside; the glowing round a shot sends out, its speed in metres a second, and how many shots have one.</summary>
+	public string WorldMuzzleEffect = "", TracerEffect = "";
+	public float TracerSpeed = 350f;
+	public int TracerEvery = 1;
+
+	/// <summary>
+	/// The game's own sound events for a shot, as heard by whoever fires and by everyone else: a single shot, the
+	/// loop of a gun kept firing, and the tail when it stops. Empty where the script names none.
+	/// </summary>
+	public string ShotEvent = "", ShotEventOutside = "", LoopEvent = "", LoopEventOutside = "", TailEvent = "", TailEventOutside = "";
+
+	static void FindSoundEvents( XmlNode root, WeaponDefinition definition )
+	{
+		foreach ( var action in root.Descendants( "action" ) )
+		{
+			string name = action.Get( "name", "" ).ToLowerInvariant();
+			foreach ( var sound in action.ChildrenNamed( "sound" ) )
+			{
+				// %env% picks the indoor or outdoor take; the plain event is the outdoor one.
+				string named = sound.Get( "name", "" ).Replace( "%env%", "", StringComparison.OrdinalIgnoreCase );
+				if ( !named.Contains( ':' ) ) continue;
+				bool own = sound.Get( "target", "" ).Equals( "firstperson", StringComparison.OrdinalIgnoreCase );
+				switch ( name )
+				{
+					case "fire": if ( own ) definition.ShotEvent = named; else definition.ShotEventOutside = named; break;
+					case "rapid_fire": if ( own ) definition.LoopEvent = named; else definition.LoopEventOutside = named; break;
+					case "spin_down": if ( own ) definition.TailEvent = named; else definition.TailEventOutside = named; break;
+				}
+			}
+		}
+	}
 
 	/// <summary>How far the light of a shot reaches, in metres.</summary>
 	public float FlashRadius;

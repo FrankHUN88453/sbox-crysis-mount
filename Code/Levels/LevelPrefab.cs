@@ -172,6 +172,15 @@ public sealed class LevelPrefab : ResourceLoader<GameMount>
 			haze.EndDistance = Math.Clamp( Amount( "Volumetric fog: Ramp end", 8000f ), 1500f, 12000f ) * GameMount.Scale * 0.2f;
 			haze.FalloffExponent = 1.1f;
 			haze.Height = Math.Clamp( Amount( "Volumetric fog: Atmosphere height", 800f ), 100f, 3000f ) * GameMount.Scale;
+			// The haze thins with height but never ends below the level's highest ground: a hilltop rising above where it
+			// stopped would stand out clear and sharp against the misted slopes below it.
+			if ( terrain is not null )
+			{
+				float top = float.MinValue;
+				foreach ( var sector in terrain.Sectors )
+					if ( sector.Heights is { Length: > 0 } heights ) top = MathF.Max( top, heights.Max() );
+				if ( top > float.MinValue ) haze.Height = MathF.Max( haze.Height, ( top - origin.Z ) * GameMount.Scale * 1.4f );
+			}
 			haze.VerticalFalloffExponent = 1f;
 			// Kept low, so that what faces away from the sun stays dark and distant slopes keep their shape.
 			sun.AddComponent<AmbientLight>().Color = skyShade;

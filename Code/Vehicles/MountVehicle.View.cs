@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System;
 using System.Linq;
 using CrysisMount.Formats;
@@ -60,6 +61,7 @@ public sealed partial class MountVehicle
 		if ( FromBehind ) PlaceBehind( camera, who );
 		else PlaceAtEye( camera, who );
 		DrawScreens( camera, who );
+		DrawWayOut( camera );
 	}
 
 	/// <summary>The game's camera behind the vehicle: held off and above the point it looks at, swung round with the look.</summary>
@@ -101,12 +103,32 @@ public sealed partial class MountVehicle
 		camera.WorldPosition = eye.WorldPosition;
 		camera.WorldRotation = who.EyeAngles.ToRotation();
 
+		// The view leans with the vehicle as the game's seat view does, as far as the seat's view doesn't keep to the
+		// horizon: looking where one looks, with the vehicle's up for up. A gunner's view leans fully, so the gun
+		// before them stands straight whatever the ground does.
+		var place = PlaceOf( _mySeat );
+		if ( _definition?.Moves != VehicleDefinition.Movement.Air && place is not null && place.Level < 1f )
+		{
+			var forward = camera.WorldRotation.Forward;
+			var up = Vector3.Lerp( WorldRotation.Up, Vector3.Up, place.Level ).Normal;
+			if ( MathF.Abs( Vector3.Dot( forward, up ) ) < 0.98f ) camera.WorldRotation = Rotation.LookAt( forward, up );
+		}
+
 		// In an aircraft the view pitches and banks with it, as the game's cockpit view does; only a gun seat looks free.
 		if ( _definition?.Moves == VehicleDefinition.Movement.Air && !( PlaceOf( _mySeat )?.Gunner ?? false ) )
 		{
 			var look = who.EyeAngles;
 			camera.WorldRotation = WorldRotation * Rotation.From( look.pitch, look.yaw - WorldRotation.Angles().yaw, 0f );
 		}
+	}
+
+	/// <summary>The key for getting out, kept small in the lower right corner, out of the way of the view and the sight.</summary>
+	static void DrawWayOut( CameraComponent camera )
+	{
+		float scale = Screen.Height / 1080f;
+		string key = ( Input.GetButtonOrigin( "use" ) ?? "use" ).ToUpperInvariant();
+		var corner = new Vector2( Screen.Width - 40f * scale, Screen.Height - 40f * scale );
+		camera.Hud.DrawText( $"[{key}]  GET OUT", 18f * scale, Color.White.WithAlpha( 0.8f ), corner, TextFlag.RightBottom );
 	}
 
 	static void Write( MovieClip root, string name, string words )
@@ -152,6 +174,26 @@ public sealed partial class MountVehicle
 		}
 
 		float scale = Screen.Height / 768f;
+
+		// Whoever works a gun has the game's crosshair where the barrel points: on what a round from its muzzle would
+		// meet, so that it follows the gun as it swings round. A machine gun's wide one, a cannon's or a launcher's brackets.
+		if ( turret is not null && !turret.Fixed && turret.Tip.IsValid() )
+		{
+			var gunned = GunOf( turret );
+			string style = gunned is null ? "wide" : gunned.ProjectileSpeed > 0f ? "box" : "wide";
+			var muzzle = Muzzle( turret );
+			var line = Scene.Trace.Ray( muzzle, muzzle + turret.Tip.WorldRotation.Forward * 600f * GameMount.Scale )
+				.IgnoreGameObjectHierarchy( GameObject ).IgnoreGameObjectHierarchy( who.GameObject )
+				.WithoutTags( "trigger", "effect", "viewmodel" ).Run();
+			var lands = line.Hit ? line.HitPosition : line.EndPosition;
+			var centre = new Vector2( Screen.Width * 0.5f, Screen.Height * 0.5f );
+			if ( Vector3.Dot( lands - camera.WorldPosition, camera.WorldRotation.Forward ) > 0f )
+			{
+				var normal = camera.PointToScreenNormal( lands );
+				centre = new Vector2( normal.x * Screen.Width, normal.y * Screen.Height );
+			}
+			Weapons.MountedWeapon.DrawGameCrosshairAt( camera, centre, Weapons.MountedWeapon.GameCrosshairFrames.GetValueOrDefault( style, 0 ), 1f );
+		}
 
 		if ( _gunScreen is not null )
 		{

@@ -719,6 +719,16 @@ public sealed partial class MountedWeapon
 		CrosshairTrace = $"asked: use {Suit.ExoSuit.UseGameScreen} owner {Owner.IsValid()} movie {_crossScreen is not null} centre {center} fade {fade}";
 		if ( !Suit.ExoSuit.UseGameScreen || !Owner.IsValid() || !Suit.ExoSuit.Of( Owner.GameObject ).IsValid() ) return false;
 
+		int frame = ForceGameCrosshair >= 0 ? ForceGameCrosshair : GameCrosshairFrames.GetValueOrDefault( CrosshairStyle, 0 );
+		return DrawGameCrosshairAt( Scene.Camera, center, frame, fade );
+	}
+
+	/// <summary>
+	/// The game's crosshair movie (libs/ui/hud_crosshair.gfx) at this frame, centred on a point of the screen; for a hand
+	/// weapon and for a gun on a vehicle alike. False where the movie can't be had.
+	/// </summary>
+	public static bool DrawGameCrosshairAt( CameraComponent camera, Vector2 center, int frame, float fade )
+	{
 		// Asked for again now and then while there is none: one that was open can be lost when the code is reloaded.
 		if ( _crossScreen is null && _crossTried > 5f )
 		{
@@ -734,11 +744,9 @@ public sealed partial class MountedWeapon
 			}
 		}
 
-		var camera = Scene.Camera;
 		var screen = _crossScreen;
 		if ( screen is null || !camera.IsValid() ) return false;
 
-		int frame = ForceGameCrosshair >= 0 ? ForceGameCrosshair : GameCrosshairFrames.GetValueOrDefault( CrosshairStyle, 0 );
 		if ( frame != _crossShows )
 		{
 			_crossShows = frame;

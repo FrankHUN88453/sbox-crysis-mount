@@ -61,6 +61,8 @@ public sealed partial class VehicleDefinition
 		public Vector3 GunAt;
 		public Rotation GunTurn = Rotation.Identity;
 		/// <summary>Where the game puts the eye of whoever sits here, and the part it is carried on, where it says.</summary>
+		/// <summary>How far the seat's own view keeps level with the horizon (the game's relativeToHorizon): 0 tips and rolls with the vehicle, 1 stays level.</summary>
+		public float Level;
 		public Vector3? EyeAt;
 		public string EyePart;
 		/// <summary>The game's camera behind for the seat: where it is held from the point it looks at, and that point, both in the vehicle's own terms.</summary>
@@ -73,6 +75,14 @@ public sealed partial class VehicleDefinition
 		public bool Hidden;
 		/// <summary>The vehicle's animations its weapons play as they fire, in turn: a barrel recoiling, a gun spinning.</summary>
 		public List<string> FireMotions = new();
+		/// <summary>
+		/// How far the gun tips, in this engine's degrees (down is positive): from as far up as <see cref="TipUp"/> to as far
+		/// down as <see cref="TipDown"/>; how far the mount swings either side of the nose, where it is held (null: all the
+		/// way round); and how fast each turns, in degrees a second. As the seat's RotateTurret says.
+		/// </summary>
+		public float TipUp = -55f, TipDown = 25f;
+		public (float Left, float Right)? SwingLimits;
+		public float TipSpeed = 90f, SwingSpeed = 90f;
 		public bool Gunner => TurnPart is not null && TipPart is not null;
 	}
 
@@ -377,6 +387,8 @@ public sealed partial class VehicleDefinition
 			{
 				made.EyeAt = seenAt + ( Place( look.Get( "offset" ) ) ?? Vector3.Zero );
 				made.EyePart = parents.GetValueOrDefault( eyeName );
+				// How far the view keeps level with the horizon rather than tipping with the vehicle: 0 tips fully.
+				made.Level = Math.Clamp( look.GetFloat( "relativeToHorizon", 0f ), 0f, 1f );
 			}
 
 			var behind = each.Descendants( "ActionThirdPerson" ).FirstOrDefault();
@@ -422,6 +434,17 @@ public sealed partial class VehicleDefinition
 					if ( Under( part, made.TipPart ) ) made.TipParts.Add( part );
 					else if ( Under( part, made.TurnPart ) ) made.TurnParts.Add( part );
 				}
+
+				// How far and how fast: the game's pitch is up-positive, this engine's down-positive.
+				float[] Limits( XmlNode axis ) => axis?.Child( "Limits" )?.ChildrenNamed( "Limit" ).Select( x => x.GetFloat( "value", 0f ) ).ToArray() ?? Array.Empty<float>();
+				var pitch = turns?.Child( "Pitch" );
+				var yaw = turns?.Child( "Yaw" );
+				var tipping = Limits( pitch );
+				if ( tipping.Length >= 2 ) { made.TipUp = -MathF.Max( tipping[0], tipping[1] ); made.TipDown = -MathF.Min( tipping[0], tipping[1] ); }
+				var swinging = Limits( yaw );
+				if ( swinging.Length >= 2 && ( swinging[0] != 0f || swinging[1] != 0f ) ) made.SwingLimits = (MathF.Min( swinging[0], swinging[1] ), MathF.Max( swinging[0], swinging[1] ));
+				if ( pitch?.GetFloat( "speed", 0f ) is > 0f and var tipSpeed ) made.TipSpeed = tipSpeed;
+				if ( yaw?.GetFloat( "speed", 0f ) is > 0f and var swingSpeed ) made.SwingSpeed = swingSpeed;
 
 				string gun = each.Descendants( "Weapon" ).Select( x => x.Get( "class" ) ).FirstOrDefault( x => !string.IsNullOrEmpty( x ) );
 				made.GunFile = FindGun( mount, gun );

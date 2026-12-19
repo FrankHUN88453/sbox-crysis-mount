@@ -148,7 +148,10 @@ public sealed partial class MountVehicle
 
 			var aim = turret is not null && turret.Tip.IsValid() ? turret.Tip.WorldRotation : WorldRotation;
 			var from = turret is not null && turret.Tip.IsValid() ? turret.Tip.WorldPosition : WorldPosition;
-			var point = from + aim.Forward * 6000f;
+			// Where its round would land: the gun's own line, stopped by what it meets.
+			var line = Scene.Trace.Ray( from, from + aim.Forward * 600f * GameMount.Scale ).IgnoreGameObjectHierarchy( GameObject )
+				.WithoutTags( "trigger", "effect", "viewmodel", "player" ).Run();
+			var point = line.Hit ? line.HitPosition : line.EndPosition;
 			if ( Vector3.Dot( point - camera.WorldPosition, camera.WorldRotation.Forward ) <= 0f ) continue;
 
 			var normal = camera.PointToScreenNormal( point );

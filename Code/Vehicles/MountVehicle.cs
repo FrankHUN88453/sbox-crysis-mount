@@ -290,7 +290,14 @@ public sealed partial class MountVehicle : Component
 
 			float push = 0f;
 			bool against = gas != 0f && MathF.Sign( gas ) != MathF.Sign( rolling ) && MathF.Abs( rolling ) > 40f;
-			if ( handbrake || against )
+			if ( handbrake )
+			{
+				// Braked wheels hold: against the slope's pull as well as against rolling, so that a vehicle left on
+				// a hillside stays where it was left rather than creeping down it.
+				float downhill = Vector3.Dot( Scene.PhysicsWorld.Gravity, along );
+				push = -downhill * mass * share - rolling * mass * share * 8f;
+			}
+			else if ( against )
 			{
 				push = -rolling * mass * share * 5f;
 			}
@@ -306,6 +313,8 @@ public sealed partial class MountVehicle : Component
 			}
 
 			float grip = -sliding * mass * share * ( wheel.Flat ? 3f : 9f );
+			// Standing still on a slope, the tyres hold it from sliding sideways down it too.
+			if ( handbrake ) grip -= Vector3.Dot( Scene.PhysicsWorld.Gravity, across ) * mass * share;
 			if ( wheel.Flat ) push -= rolling * mass * share * 0.9f;
 
 			// A tyre can only hold so much before it lets go, and less the lighter it presses.
